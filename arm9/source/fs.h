@@ -35,6 +35,7 @@ bool remountCtrNandPartition(bool switchMainDir);
 void unmountPartitions(void);
 
 u32 fileRead(void *dest, const char *path, u32 maxSize);
+u32 fileReadAt(void *dest, const char *path, u32 offset, u32 size);
 u32 getFileSize(const char *path);
 bool fileWrite(const void *buffer, const char *path, u32 size);
 bool fileDelete(const char *path);

@@ -31,6 +31,7 @@
 #include "memory.h"
 #include "fmt.h"
 #include "ifile.h"
+#include "menus/miscellaneous.h"
 
 extern Handle preTerminationEvent;
 
@@ -300,6 +301,30 @@ static Result ERRF_SaveErrorToFile(ERRF_FatalErrInfo *info)
     return res;
 }
 
+static bool ERRF_IsHomeMenuAmFailure(const ERRF_FatalErrInfo *info)
+{
+    if(R_MODULE(info->resCode) != RM_AM)
+        return false;
+
+    Handle processHandle = 0;
+    u64 titleId = 0;
+    Result res = svcOpenProcess(&processHandle, info->procId);
+    if(R_SUCCEEDED(res))
+    {
+        res = svcGetProcessInfo((s64 *)&titleId, processHandle, 0x10001);
+        svcCloseHandle(processHandle);
+    }
+    if(R_FAILED(res))
+        return false;
+
+    return titleId == 0x0004003000008F02ULL ||
+           titleId == 0x0004003000008202ULL ||
+           titleId == 0x0004003000009802ULL ||
+           titleId == 0x000400300000A902ULL ||
+           titleId == 0x000400300000A102ULL ||
+           titleId == 0x000400300000B102ULL;
+}
+
 void ERRF_HandleCommands(void)
 {
     u32 *cmdbuf = getThreadCommandBuffer();
@@ -311,6 +336,13 @@ void ERRF_HandleCommands(void)
         {
             ERRF_PreprocessErrInfo(&info, (cmdbuf + 1));
             ERRF_SaveErrorToFile(&info);
+            if(ERRF_IsHomeMenuAmFailure(&info))
+            {
+                // The fatal request has already completed, so the PXI ring
+                // contains both its request buffers and Process9's Result.
+                // Persist it before ErrDisp waits for the reboot button.
+                MiscellaneousMenu_WritePxiTraceFile(NULL, NULL);
+            }
             if(!menuShouldExit && info.type != ERRF_ERRTYPE_LOG_ONLY)
             {
                 menuEnter();

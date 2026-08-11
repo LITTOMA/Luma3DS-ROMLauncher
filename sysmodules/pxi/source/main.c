@@ -12,6 +12,8 @@ This is part of 3ds_pxi, which is licensed under the MIT license (see LICENSE fo
 #include "MyThread.h"
 #include "receiver.h"
 #include "sender.h"
+#include "trace.h"
+#include "raw_program.h"
 
 Handle PXISyncInterrupt = 0, PXITransferMutex = 0;
 Handle terminationRequestedEvent = 0;
@@ -131,6 +133,11 @@ void __wrap_exit(int rc)
 void initSystem(void)
 {
     __sync_init();
+    RawProgram_Init();
+    PxiTrace_Init();
+
+    for(u32 i = 0; i < 10; i++)
+        sessionManager.sessionData[i].arm9ServiceId = i;
 
     assertSuccess(svcCreateEvent(&terminationRequestedEvent, RESET_STICKY));
 

@@ -4,6 +4,7 @@
 #include "memory.h"
 #include "strings.h"
 #include "romfsredir.h"
+#include "savedirredir.h"
 #include "util.h"
 
 static u32 patchMemory(u8 *start, u32 size, const void *pattern, u32 patSize, s32 offset, const void *replace, u32 repSize, u32 count)
@@ -32,6 +33,78 @@ static u32 patchMemory(u8 *start, u32 size, const void *pattern, u32 patSize, s3
 static Result fileOpen(IFile *file, FS_ArchiveID archiveId, const char *path, u32 flags)
 {
     return IFile_Open(file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, path), flags);
+}
+
+typedef struct HomeMenuCodeDumpInfo
+{
+    u32 magic;
+    u32 formatVersion;
+    u32 titleIdLow;
+    u32 titleIdHigh;
+    u32 titleVersion;
+    u32 codeSize;
+    u32 textSize;
+    u32 roSize;
+    u32 dataSize;
+    u32 roAddress;
+    u32 dataAddress;
+} HomeMenuCodeDumpInfo;
+
+static void dumpHomeMenuCode(u64 progId, u16 progVer, const u8 *code,
+                             u32 size, u32 textSize, u32 roSize, u32 dataSize,
+                             u32 roAddress, u32 dataAddress)
+{
+    static bool dumped = false;
+    if(dumped || !isSdMode)
+        return;
+
+    IFile codeFile = {0};
+    Result res = fileOpen(&codeFile, ARCHIVE_SDMC,
+                          "/luma/logs/homemenu-code.bin",
+                          FS_OPEN_CREATE | FS_OPEN_WRITE);
+    if(R_FAILED(res))
+        return;
+
+    dumped = true;
+    u64 written = 0;
+    res = IFile_SetSize(&codeFile, 0);
+    if(R_SUCCEEDED(res))
+        res = IFile_Write(&codeFile, &written, code, size, FS_WRITE_FLUSH);
+    if(R_SUCCEEDED(res) && written == size)
+        res = IFile_SetSize(&codeFile, size);
+    IFile_Close(&codeFile);
+    if(R_FAILED(res) || written != size)
+        return;
+
+    HomeMenuCodeDumpInfo info = {
+        .magic = 0x50444D48, // "HMDP"
+        .formatVersion = 1,
+        .titleIdLow = (u32)progId,
+        .titleIdHigh = (u32)(progId >> 32),
+        .titleVersion = progVer,
+        .codeSize = size,
+        .textSize = textSize,
+        .roSize = roSize,
+        .dataSize = dataSize,
+        .roAddress = roAddress,
+        .dataAddress = dataAddress,
+    };
+
+    IFile infoFile = {0};
+    written = 0;
+    res = fileOpen(&infoFile, ARCHIVE_SDMC,
+                   "/luma/logs/homemenu-info.bin",
+                   FS_OPEN_CREATE | FS_OPEN_WRITE);
+    if(R_SUCCEEDED(res))
+    {
+        res = IFile_SetSize(&infoFile, 0);
+        if(R_SUCCEEDED(res))
+            res = IFile_Write(&infoFile, &written, &info, sizeof(info),
+                              FS_WRITE_FLUSH);
+        if(R_SUCCEEDED(res) && written == sizeof(info))
+            IFile_SetSize(&infoFile, sizeof(info));
+        IFile_Close(&infoFile);
+    }
 }
 
 static bool dirCheck(FS_ArchiveID archiveId, const char *path)
@@ -148,6 +221,101 @@ static u32 findFunctionStart(u8 *code, u32 pos)
     return 0xFFFFFFFF;
 }
 
+static u32 findTextPayloadSpace(u8 *code, u32 textSize, u32 payloadSize)
+{
+    u32 roundedTextSize = (textSize + 4095) & 0xFFFFF000;
+    u32 firstOffset = (textSize + 3) & ~3;
+
+    if(payloadSize == 0 || firstOffset > roundedTextSize ||
+       payloadSize > roundedTextSize - firstOffset)
+        return 0xFFFFFFFF;
+
+    for(u32 offset = firstOffset; offset <= roundedTextSize - payloadSize;
+        offset += 4)
+    {
+        u32 i;
+        for(i = 0; i < payloadSize && code[offset + i] == 0; i++);
+        if(i == payloadSize) return offset;
+    }
+
+    return 0xFFFFFFFF;
+}
+
+static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
+                               u32 *fsTryOpenFile,
+                               u32 *fsTryOpenDirectory,
+                               u32 *fsCommitSaveData,
+                               u32 chainedOpenFile)
+{
+    *fsMountArchive = *fsTryOpenDirectory =
+        *fsCommitSaveData = 0xFFFFFFFF;
+    *fsTryOpenFile = chainedOpenFile;
+
+    for(u32 addr = 0; addr <= size - 4; addr += 4)
+    {
+        u32 *addr32 = (u32 *)(code + addr);
+
+        if(*fsMountArchive == 0xFFFFFFFF)
+        {
+            bool firstSignature = addr <= size - 12 &&
+                                  addr32[0] == 0xE5970010 &&
+                                  addr32[1] == 0xE1CD20D8 &&
+                                  (addr32[2] & 0xFFFFFF) == 0x008D0000;
+            bool secondSignature = addr <= size - 16 &&
+                                   addr32[0] == 0xE24DD028 &&
+                                   addr32[1] == 0xE1A04000 &&
+                                   addr32[2] == 0xE59F60A8 &&
+                                   addr32[3] == 0xE3A0C001;
+
+            if(firstSignature || secondSignature)
+                *fsMountArchive = findFunctionStart(code, addr);
+        }
+
+        if(addr32[0] == 0xE351003A && addr <= size - 0x40)
+        {
+            if(*fsTryOpenFile == 0xFFFFFFFF &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xD] == 0xE590C000 &&
+               addr32[0xF] == 0xE12FFF3C)
+                *fsTryOpenFile = findFunctionStart(code, addr);
+
+            if(*fsTryOpenDirectory == 0xFFFFFFFF &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xC] == 0xE5903004 &&
+               addr32[0xE] == 0xE12FFF33)
+                *fsTryOpenDirectory = findFunctionStart(code, addr);
+        }
+
+        // Nintendo SDK SaveData shutdown helper.  It first issues the
+        // SaveData-only commit command and only then unregisters data:.
+        // ARCHIVE_SDMC has no such commit operation: ordinary file writes are
+        // already persistent.  Locate the commit wrapper itself so the Raw
+        // directory backend can replace it with a successful no-op without
+        // weakening the subsequent unmount/cleanup path.
+        if(*fsCommitSaveData == 0xFFFFFFFF && addr <= size - 0x54 &&
+           addr32[0] == 0xE92D4010 &&
+           addr32[1] == 0xE24DD020 &&
+           (addr32[2] & 0xFF000000) == 0xEB000000 &&
+           addr32[3] == 0xE3500000 &&
+           addr32[4] == 0x059F003C &&
+           addr32[5] == 0x0A00000C &&
+           addr32[8] == 0xE59F0030 &&
+           addr32[9] == 0xE3A04000 &&
+           addr32[10] == 0xE5901010 &&
+           addr32[19] == 0xE28DD020 &&
+           addr32[20] == 0xE8BD8010)
+            *fsCommitSaveData = addr;
+
+        if(*fsMountArchive != 0xFFFFFFFF &&
+           *fsTryOpenFile != 0xFFFFFFFF &&
+           *fsTryOpenDirectory != 0xFFFFFFFF &&
+           *fsCommitSaveData != 0xFFFFFFFF)
+            return true;
+    }
+
+    return false;
+}
+
 static inline bool findLayeredFsSymbols(u8 *code, u32 size, u32 *fsMountArchive, u32 *fsRegisterArchive, u32 *fsTryOpenFile, u32 *fsOpenFileDirectly, u32 *fsUnMountArchive)
 {
     u32 found = 0,
@@ -205,8 +373,10 @@ static inline bool findLayeredFsPayloadOffset(u8 *code, u32 size, u32 roSize, u3
         roundedRoSize = ((roSize + 4095) & 0xFFFFF000),
         roundedDataSize = ((dataSize + 4095) & 0xFFFFF000);
 
-    //First check for sufficient padding at the end of the .text segment
-    if(roundedTextSize - size >= romfsRedirPatchSize) *payloadOffset = size;
+    // First check for a clear run in .text padding.  Other loader payloads
+    // may already occupy the beginning of the padding.
+    u32 textSpace = findTextPayloadSpace(code, size, romfsRedirPatchSize);
+    if(textSpace != 0xFFFFFFFF) *payloadOffset = textSpace;
     else
     {
         //If there isn't enough padding look for the "throwFatalError" function to replace
@@ -562,10 +732,133 @@ exit:
     return ret;
 }
 
-static inline bool patchLayeredFs(u64 progId, u8 *code, u32 size, u32 textSize, u32 roSize, u32 dataSize, u32 roAddress, u32 dataAddress)
+static bool rawSaveDirectoryIsActive(u64 progId, const char *savePath)
+{
+    static const char activePath[] = "/luma/roms/saves/.active";
+    char expectedTitleId[] = "0000000000000000";
+    char activeTitleId[16];
+    IFile file;
+    u64 total = 0;
+
+    if(!isSdMode || !dirCheck(ARCHIVE_SDMC, savePath)) return false;
+
+    progIdToStr(expectedTitleId + sizeof(expectedTitleId) - 2, progId);
+    if(R_FAILED(fileOpen(&file, ARCHIVE_SDMC, activePath, FS_OPEN_READ)))
+        return false;
+
+    Result res = IFile_Read(&file, &total, activeTitleId,
+                            sizeof(activeTitleId));
+    IFile_Close(&file);
+
+    return R_SUCCEEDED(res) && total == sizeof(activeTitleId) &&
+           memcmp(activeTitleId, expectedTitleId,
+                  sizeof(activeTitleId)) == 0;
+}
+
+static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
+                                      u32 fsMountArchive)
+{
+    for(u32 addr = 8; addr <= textSize - 4; addr += 4)
+    {
+        u32 *instruction = (u32 *)(code + addr);
+        if(instruction[0] == MAKE_BRANCH_LINK(addr, fsMountArchive) &&
+           instruction[-2] == 0xE3A01004 &&
+           instruction[-1] == 0xE1A0000D)
+            return addr - 8;
+    }
+
+    return 0xFFFFFFFF;
+}
+
+static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
+                                  u32 chainedOpenFile)
+{
+    char savePath[] = "/luma/roms/saves/0000000000000000";
+    progIdToStr(savePath + sizeof(savePath) - 2, progId);
+
+    // Rosalina publishes both the directory and the active RawProgram TID.
+    // Their conjunction prevents stale directories or installed titles from
+    // activating this patch.
+    if(!rawSaveDirectoryIsActive(progId, savePath)) return true;
+
+    u32 fsMountArchive,
+        fsTryOpenFile,
+        fsTryOpenDirectory,
+        fsCommitSaveData;
+    if(!findSaveDirSymbols(code, textSize, &fsMountArchive, &fsTryOpenFile,
+                          &fsTryOpenDirectory, &fsCommitSaveData,
+                          chainedOpenFile))
+        return false;
+
+    u32 saveMountId = findSaveMountIdInstruction(code, textSize,
+                                                 fsMountArchive);
+    u32 payloadOffset = findTextPayloadSpace(code, textSize,
+                                             savedirRedirPatchSize);
+    if(saveMountId == 0xFFFFFFFF || payloadOffset == 0xFFFFFFFF)
+        return false;
+
+    u32 directoryEntryOffset = (u32)savedirRedirPatchDirectory -
+                               (u32)savedirRedirPatch;
+    u32 fileSubstitutedOffset = (u32)&savedirRedirPatchSubstitutedFile -
+                                (u32)savedirRedirPatch;
+    u32 fileHookOffset = (u32)&savedirRedirPatchHookFile -
+                         (u32)savedirRedirPatch;
+    u32 directoryHookOffset = (u32)&savedirRedirPatchHookDirectory -
+                              (u32)savedirRedirPatch;
+
+    u32 fileInstruction = *(u32 *)(code + fsTryOpenFile);
+    if(chainedOpenFile != 0xFFFFFFFF)
+    {
+        // LayeredFS already owns the entry.  Re-encode its position-relative
+        // branch at our substituted-instruction slot, producing the chain:
+        // SaveDir -> LayeredFS -> original SDK function.
+        if((fileInstruction & 0xFF000000) != 0xEA000000) return false;
+        s32 branchOffset = ((s32)(fileInstruction << 8)) >> 6;
+        u32 layeredFsEntry = (u32)((s32)(fsTryOpenFile + 8) +
+                                   branchOffset);
+        savedirRedirPatchSubstitutedFile =
+            MAKE_BRANCH(payloadOffset + fileSubstitutedOffset,
+                        layeredFsEntry);
+    }
+    else
+        savedirRedirPatchSubstitutedFile = fileInstruction;
+    savedirRedirPatchHookFile = MAKE_BRANCH(payloadOffset + fileHookOffset,
+                                            fsTryOpenFile + 4);
+    savedirRedirPatchSubstitutedDirectory =
+        *(u32 *)(code + fsTryOpenDirectory);
+    savedirRedirPatchHookDirectory =
+        MAKE_BRANCH(payloadOffset + directoryHookOffset,
+                    fsTryOpenDirectory + 4);
+    memcpy(savedirRedirPatchTitleId, "0000000000000000", 16);
+    progIdToStr(savedirRedirPatchTitleId + 15, progId);
+
+    memcpy(code + payloadOffset, savedirRedirPatch,
+           savedirRedirPatchSize);
+
+    // Commit all supporting behavior first and the archive identity last.
+    // For an ordinary directory-backed archive, SaveData commit is a no-op;
+    // the original caller still proceeds through its normal data: unmount.
+    *(u32 *)(code + fsTryOpenFile) =
+        MAKE_BRANCH(fsTryOpenFile, payloadOffset);
+    *(u32 *)(code + fsTryOpenDirectory) =
+        MAKE_BRANCH(fsTryOpenDirectory,
+                    payloadOffset + directoryEntryOffset);
+    *(u32 *)(code + fsCommitSaveData) = 0xE3A00000; // mov r0, #0
+    *(u32 *)(code + fsCommitSaveData + 4) = 0xE12FFF1E; // bx lr
+    *(u32 *)(code + saveMountId) = 0xE3A01009;
+
+    return true;
+}
+
+static inline bool patchLayeredFs(u64 progId, u8 *code, u32 size,
+                                  u32 textSize, u32 roSize, u32 dataSize,
+                                  u32 roAddress, u32 dataAddress,
+                                  u32 *patchedOpenFile)
 {
     /* Here we look for "/luma/titles/[u64 titleID in hex, uppercase]/romfs"
        If it exists it should be a folder containing ROMFS files */
+
+    *patchedOpenFile = 0xFFFFFFFF;
 
     char path[] = "/luma/titles/0000000000000000/romfs";
     progIdToStr(path + 28, progId);
@@ -645,6 +938,7 @@ static inline bool patchLayeredFs(u64 progId, u8 *code, u32 size, u32 textSize, 
     //Place the hooks
     *(u32 *)(code + fsOpenFileDirectly) = MAKE_BRANCH(fsOpenFileDirectly, payloadOffset);
     *(u32 *)(code + fsTryOpenFile) = MAKE_BRANCH(fsTryOpenFile, payloadOffset + 12);
+    *patchedOpenFile = fsTryOpenFile;
 
     return true;
 }
@@ -661,9 +955,17 @@ void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 ro
     bool isApp = ((progId >> 32) & ~0x12) == 0x00040000;
     bool isApplet = (progId >> 32) == 0x00040030;
     bool isSysmodule = (progId >> 32) == 0x00040130;
+    u32 layeredFsOpenFile = 0xFFFFFFFF;
 
     if(isHomeMenu)
     {
+        // Preserve the exact decompressed image before any Luma patches.  A
+        // HOME-side fatal Result only provides the reporting PC; this dump
+        // lets us resolve that PC without guessing or hard-coding a firmware
+        // revision.  It is written once per boot and never read at runtime.
+        dumpHomeMenuCode(progId, progVer, code, size, textSize, roSize,
+                         dataSize, roAddress, dataAddress);
+
         bool applyRegionFreePatch = true;
 
         switch(progId)
@@ -1008,9 +1310,15 @@ void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 ro
 
             if(isLumaWithKext && loadTitleLocaleConfig(progId, &mask, &regionId, &languageId, &countryId, &stateId))
                 svcKernelSetState(0x10001, ((u32)stateId << 24) | ((u32)countryId << 16) | ((u32)languageId << 8) | ((u32)regionId << 4) | (u32)mask , progId);
-            if(!patchLayeredFs(progId, code, size, textSize, roSize, dataSize, roAddress, dataAddress)) goto error;
+            if(!patchLayeredFs(progId, code, size, textSize, roSize, dataSize,
+                               roAddress, dataAddress, &layeredFsOpenFile))
+                goto error;
         }
     }
+
+    if(isApp && !patchRawSaveDirectory(progId, code, textSize,
+                                       layeredFsOpenFile))
+        goto error;
 
     nextGamePatchDisabled = false;
     return;

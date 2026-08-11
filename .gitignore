@@ -19,6 +19,19 @@ exceptions/arm11/build
 .project
 .cproject
 .settings
+.ghidra-headless-profile
+GhidraProjects
+
+# Local reverse-engineering inputs and generated reports.  Keep the small
+# Markdown conclusions and reproducible Ghidra scripts in Git instead.
+analysis/**/*.bin
+analysis/**/*.cxi
+analysis/**/*.dmp
+analysis/**/*.log
+analysis/**/*.txt
+analysis/**/GhidraProjects
+analysis/ghidra
+analysis/**/exefs
 
 Luma3DS*.zip
 hbmenu.zip

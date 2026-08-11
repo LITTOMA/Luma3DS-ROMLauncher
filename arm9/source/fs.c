@@ -115,6 +115,23 @@ u32 fileRead(void *dest, const char *path, u32 maxSize)
     return result == FR_OK ? ret : 0;
 }
 
+u32 fileReadAt(void *dest, const char *path, u32 offset, u32 size)
+{
+    FIL file;
+    FRESULT result = f_open(&file, path, FA_READ);
+    unsigned int read = 0;
+
+    if(result != FR_OK)
+        return 0;
+
+    result = f_lseek(&file, offset);
+    if(result == FR_OK)
+        result = f_read(&file, dest, size, &read);
+    result |= f_close(&file);
+
+    return result == FR_OK ? (u32)read : 0;
+}
+
 u32 getFileSize(const char *path)
 {
     return fileRead(NULL, path, 0);

@@ -39,6 +39,7 @@
 #include "memory.h"
 #include "config.h"
 #include "utils.h"
+#include "fmt.h"
 #include "arm9_exception_handlers.h"
 #include "large_patches.h"
 
@@ -46,6 +47,362 @@
 
 extern u16 launchedPath[];
 extern u32 firmProtoVersion;
+
+#define RAWIMG_PRIMARY_PATH  "sdmc:/luma/roms/boot.3ds"
+#define RAWIMG_CXI_PATH      "sdmc:/luma/roms/boot.cxi"
+
+typedef struct
+{
+    const char *path;
+    u32 fileSize;
+    u32 ncchOffset;
+    u32 ncchSize;
+    u32 titleIdLow;
+    u32 titleIdHigh;
+    u32 partitionIndex;
+    bool isNcsd;
+} RawImageDescriptor;
+
+static u32 rawImgReadLe32(const u8 *p)
+{
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+static bool rawImgHeaderIsExecutableNcch(const u8 *header)
+{
+    return memcmp(header + 0x100, "NCCH", 4) == 0 &&
+           rawImgReadLe32(header + 0x180) != 0 &&
+           (rawImgReadLe32(header + 0x118) != 0 || rawImgReadLe32(header + 0x11C) != 0);
+}
+
+static bool rawImgGetNcchSize(const u8 *header, u32 availableSize, u32 *ncchSize)
+{
+    u32 mediaUnitShift = 9 + header[0x18E];
+    u32 mediaUnits = rawImgReadLe32(header + 0x104);
+
+    if(mediaUnitShift >= 32 || mediaUnits == 0 || mediaUnits > (availableSize >> mediaUnitShift))
+        return false;
+
+    *ncchSize = mediaUnits << mediaUnitShift;
+    return *ncchSize >= 0x200;
+}
+
+static bool rawImgTryPath(const char *path, RawImageDescriptor *descriptor)
+{
+    u8 header[0x200];
+    u32 fileSize = getFileSize(path);
+
+    if(fileSize < sizeof(header) || fileReadAt(header, path, 0, sizeof(header)) != sizeof(header))
+        return false;
+
+    if(rawImgHeaderIsExecutableNcch(header))
+    {
+        u32 ncchSize;
+        if(!rawImgGetNcchSize(header, fileSize, &ncchSize))
+            return false;
+
+        descriptor->path = path;
+        descriptor->fileSize = fileSize;
+        descriptor->ncchOffset = 0;
+        descriptor->ncchSize = ncchSize;
+        descriptor->titleIdLow = rawImgReadLe32(header + 0x118);
+        descriptor->titleIdHigh = rawImgReadLe32(header + 0x11C);
+        descriptor->partitionIndex = 0;
+        descriptor->isNcsd = false;
+        return true;
+    }
+
+    if(memcmp(header + 0x100, "NCSD", 4) != 0)
+        return false;
+
+    for(u32 partition = 0; partition < 8; partition++)
+    {
+        u32 offsetUnits = rawImgReadLe32(header + 0x120 + 8 * partition);
+        u32 sizeUnits = rawImgReadLe32(header + 0x124 + 8 * partition);
+
+        if(offsetUnits == 0 || sizeUnits == 0 || offsetUnits > (fileSize >> 9) ||
+           sizeUnits > (fileSize >> 9) - offsetUnits)
+            continue;
+
+        u32 ncchOffset = offsetUnits << 9;
+        u32 partitionSize = sizeUnits << 9;
+        if(fileReadAt(header, path, ncchOffset, sizeof(header)) != sizeof(header) ||
+           !rawImgHeaderIsExecutableNcch(header))
+            continue;
+
+        u32 ncchSize;
+        if(!rawImgGetNcchSize(header, partitionSize, &ncchSize))
+            continue;
+
+        descriptor->path = path;
+        descriptor->fileSize = fileSize;
+        descriptor->ncchOffset = ncchOffset;
+        descriptor->ncchSize = ncchSize;
+        descriptor->titleIdLow = rawImgReadLe32(header + 0x118);
+        descriptor->titleIdHigh = rawImgReadLe32(header + 0x11C);
+        descriptor->partitionIndex = partition;
+        descriptor->isNcsd = true;
+        return true;
+    }
+
+    return false;
+}
+
+static bool rawImgDetect(RawImageDescriptor *descriptor)
+{
+    memset(descriptor, 0, sizeof(*descriptor));
+    return rawImgTryPath(RAWIMG_PRIMARY_PATH, descriptor) ||
+           rawImgTryPath(RAWIMG_CXI_PATH, descriptor);
+}
+
+static void rawImgWriteDescriptorLog(const RawImageDescriptor *descriptor, bool found,
+                                     bool diagnosticInstalled)
+{
+    static const char logPath[] = "sdmc:/luma/logs/rawimg-backend.txt";
+    char log[512];
+    int logSize;
+
+    createDir("sdmc:/luma/logs");
+    if(found)
+    {
+        logSize = sprintf(
+            log,
+            "Luma3DS raw-image ProgramContent source v3\n"
+            "state=%s\n"
+            "target_title_id=%08lx%08lx\n"
+            "path=%s\n"
+            "container=%s\n"
+            "file_size=0x%08lx\n"
+            "ncch_offset=0x%08lx\n"
+            "ncch_size=0x%08lx\n"
+            "partition_index=%lu\n"
+            "diagnostic=%s\n"
+            "route=official-media1-installed-state-private-raw-factory\n",
+            diagnosticInstalled ? "installed-state-private-raw-factory-ready" :
+                                  "descriptor-ready-official-fallback",
+            descriptor->titleIdHigh,
+            descriptor->titleIdLow,
+            descriptor->path,
+            descriptor->isNcsd ? "NCSD" : "CXI",
+            descriptor->fileSize,
+            descriptor->ncchOffset,
+            descriptor->ncchSize,
+            descriptor->partitionIndex,
+            diagnosticInstalled ? "installed" : "not-installed"
+        );
+    }
+    else
+    {
+        logSize = sprintf(
+            log,
+            "Luma3DS raw-image ProgramContent source v3\n"
+            "state=no-valid-image-official-fallback\n"
+            "selection=fixed-path-dynamic-title-id\n"
+            "searched=" RAWIMG_PRIMARY_PATH "\n"
+            "searched=" RAWIMG_CXI_PATH "\n"
+        );
+    }
+
+    fileWrite(log, logPath, (u32)logSize);
+}
+
+static bool rawImgMakeThumbBlx(u16 *call, u32 callAddress, u32 destination)
+{
+    // ARMv5 Thumb BLX immediate encoding, using the same layout as
+    // patchP9AMTicketWrapperZeroKeyIV below.  destination is ARM-state.
+    s32 opjumpdistance = (s32)(destination - (callAddress + 2)) / 2;
+    if(opjumpdistance < -0x1fffff || opjumpdistance > 0x1fffff)
+        return false;
+
+    u32 op = (0xE800F000U | (((u32)opjumpdistance & 0x7FF) << 16) |
+              (((u32)opjumpdistance >> 11) & 0x3FF) |
+              (((u32)opjumpdistance >> 21) & 0x400)) & ~(1U << 16);
+    call[0] = (u16)op;
+    call[1] = (u16)(op >> 16);
+    return true;
+}
+
+static bool rawImgMakeThumbBl(u16 *call, u32 callAddress, u32 destination)
+{
+    // ARMv5 Thumb BL immediate.  Both caller and destination remain Thumb.
+    s32 byteOffset = (s32)(destination - (callAddress + 4));
+    if((byteOffset & 1) != 0 || byteOffset < -0x400000 || byteOffset > 0x3FFFFE)
+        return false;
+
+    call[0] = 0xF000 | (((u32)byteOffset >> 12) & 0x7FF);
+    call[1] = 0xF800 | (((u32)byteOffset >> 1) & 0x7FF);
+    return true;
+}
+
+
+static bool rawImgRangeIsZero(const u8 *range, u32 size)
+{
+    for(u32 i = 0; i < size; i++)
+        if(range[i] != 0)
+            return false;
+    return true;
+}
+
+static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size, u32 process9MemAddr,
+                                            const RawImageDescriptor *descriptor)
+{
+    // Retail 11.17 Process9 only.  Keep the complete official media=1
+    // InstalledTitleState and 0x3c archive-backend chain.  If state creation
+    // fails with NotFound for the exact virtual title, accept the partial
+    // state and install a private, correctly laid-out RawFactory at state+4.
+    // It has a private Open/Release vtable and the official cache/lock fields;
+    // no Process9 global factory vtable is modified.  SaveData is separate.
+    static const u32 openAllocationCaptureCallAddress = 0x08078F52;
+    static const u32 installedStatePostInitAddress = 0x0805EC8A;
+    static const u32 contentSizeCompareAddress = 0x0806E7CA;
+    static const u32 installedContentCheckAddress = 0x0806E6D8;
+    static const u32 installedDigestMode1CallAddress = 0x0806E8FC;
+    static const u32 installedDigestMode0CallAddress = 0x0806EA60;
+    static const u32 command45HandlerAddress = 0x08089880;
+    static const u32 command45Capacity = 0x1A0;
+    static const u32 backendAddress = 0x080940D8;
+    static const u32 backendCapacity = 0x80;
+    static const u16 expectedOpenAllocationInstructions[2] = {0x2800, 0x9003};
+    static const u16 expectedInstalledStatePostInit[2] = {0x1E05, 0xDA13};
+    static const u16 expectedContentSizeCompare[2] = {0x4071, 0x4308};
+    static const u16 expectedInstalledContentCheck[2] = {0x4919, 0x428D};
+    static const u16 expectedInstalledDigestMode1Call[2] = {0xF7FF, 0xFFA6};
+    static const u16 expectedInstalledDigestMode0Call[2] = {0xF7FF, 0xFEF4};
+    static const u32 expectedCommand45Start[2] = {0xE59F08F0, 0xE5941000};
+    static const u32 expectedCommand46Start[2] = {0xE59F075C, 0xE5941000};
+    static const u32 expectedBackendPrefix[2] = {0x02020202, 0x00000040};
+    static const u32 expectedBackendSuffix[2] = {0x0000001C, 0x00000043};
+
+    if(process9MemAddr > openAllocationCaptureCallAddress ||
+       process9MemAddr > installedStatePostInitAddress ||
+       process9MemAddr > contentSizeCompareAddress ||
+       process9MemAddr > installedContentCheckAddress ||
+       process9MemAddr > installedDigestMode1CallAddress ||
+       process9MemAddr > installedDigestMode0CallAddress ||
+       process9MemAddr > command45HandlerAddress ||
+       process9MemAddr > backendAddress)
+        return false;
+
+    u32 openCaptureOffset = openAllocationCaptureCallAddress - process9MemAddr;
+    u32 installedStatePostInitOffset = installedStatePostInitAddress - process9MemAddr;
+    u32 contentSizeCompareOffset = contentSizeCompareAddress - process9MemAddr;
+    u32 installedContentCheckOffset = installedContentCheckAddress - process9MemAddr;
+    u32 installedDigestMode1CallOffset = installedDigestMode1CallAddress - process9MemAddr;
+    u32 installedDigestMode0CallOffset = installedDigestMode0CallAddress - process9MemAddr;
+    u32 primaryOffset = command45HandlerAddress - process9MemAddr;
+    u32 backendOffset = backendAddress - process9MemAddr;
+    if(rawImgDiagPatchSize > command45Capacity ||
+       rawImgBackendPatchSize != backendCapacity ||
+       openCaptureOffset > size ||
+       sizeof(expectedOpenAllocationInstructions) > size - openCaptureOffset ||
+       installedStatePostInitOffset > size ||
+       sizeof(expectedInstalledStatePostInit) > size - installedStatePostInitOffset ||
+       contentSizeCompareOffset > size ||
+       sizeof(expectedContentSizeCompare) > size - contentSizeCompareOffset ||
+       installedContentCheckOffset > size ||
+       sizeof(expectedInstalledContentCheck) > size - installedContentCheckOffset ||
+       installedDigestMode1CallOffset > size ||
+       sizeof(expectedInstalledDigestMode1Call) > size - installedDigestMode1CallOffset ||
+       installedDigestMode0CallOffset > size ||
+       sizeof(expectedInstalledDigestMode0Call) > size - installedDigestMode0CallOffset ||
+       primaryOffset > size || command45Capacity > size - primaryOffset ||
+       sizeof(expectedCommand46Start) > size - primaryOffset - command45Capacity ||
+       backendOffset < sizeof(expectedBackendPrefix) || backendOffset > size ||
+       backendCapacity > size - backendOffset ||
+       sizeof(expectedBackendSuffix) > size - backendOffset - backendCapacity)
+        return false;
+
+    if(memcmp(pos + openCaptureOffset, expectedOpenAllocationInstructions,
+              sizeof(expectedOpenAllocationInstructions)) != 0 ||
+       memcmp(pos + installedStatePostInitOffset, expectedInstalledStatePostInit,
+              sizeof(expectedInstalledStatePostInit)) != 0 ||
+       memcmp(pos + contentSizeCompareOffset, expectedContentSizeCompare,
+              sizeof(expectedContentSizeCompare)) != 0 ||
+       memcmp(pos + installedContentCheckOffset, expectedInstalledContentCheck,
+              sizeof(expectedInstalledContentCheck)) != 0 ||
+       memcmp(pos + installedDigestMode1CallOffset, expectedInstalledDigestMode1Call,
+              sizeof(expectedInstalledDigestMode1Call)) != 0 ||
+       memcmp(pos + installedDigestMode0CallOffset, expectedInstalledDigestMode0Call,
+              sizeof(expectedInstalledDigestMode0Call)) != 0 ||
+       memcmp(pos + primaryOffset, expectedCommand45Start,
+              sizeof(expectedCommand45Start)) != 0 ||
+       memcmp(pos + primaryOffset + command45Capacity, expectedCommand46Start,
+              sizeof(expectedCommand46Start)) != 0 ||
+       memcmp(pos + backendOffset - sizeof(expectedBackendPrefix),
+              expectedBackendPrefix, sizeof(expectedBackendPrefix)) != 0 ||
+       !rawImgRangeIsZero(pos + backendOffset, backendCapacity) ||
+       memcmp(pos + backendOffset + backendCapacity, expectedBackendSuffix,
+              sizeof(expectedBackendSuffix)) != 0)
+        return false;
+
+    u32 openHookAddress = command45HandlerAddress +
+                          (u32)(rawImgOpenCaptureHook - rawImgDiagPatch);
+    u32 installedStateHookAddress = command45HandlerAddress +
+        (u32)(rawImgInstalledStatePostInitHook - rawImgDiagPatch);
+    u32 contentSizeCompareHookAddress = command45HandlerAddress +
+        (u32)(rawImgContentSizeCompareHook - rawImgDiagPatch);
+    u32 installedContentHookAddress = backendAddress +
+        (u32)(rawImgInstalledContentCheckHook - rawImgBackendPatch);
+    u32 installedDigestHookAddress = command45HandlerAddress +
+        (u32)(rawImgInstalledDigestHook - rawImgDiagPatch);
+    u16 openHookCall[2];
+    u16 installedStateHookCall[2];
+    u16 contentSizeCompareHookCall[2];
+    u16 installedContentHookCall[2];
+    u16 installedDigestMode1HookCall[2];
+    u16 installedDigestMode0HookCall[2];
+    if(!rawImgMakeThumbBlx(openHookCall, openAllocationCaptureCallAddress,
+                           openHookAddress) ||
+       !rawImgMakeThumbBl(installedStateHookCall, installedStatePostInitAddress,
+                          installedStateHookAddress) ||
+       !rawImgMakeThumbBl(contentSizeCompareHookCall, contentSizeCompareAddress,
+                          contentSizeCompareHookAddress) ||
+       !rawImgMakeThumbBl(installedContentHookCall, installedContentCheckAddress,
+                          installedContentHookAddress) ||
+       !rawImgMakeThumbBl(installedDigestMode1HookCall, installedDigestMode1CallAddress,
+                          installedDigestHookAddress) ||
+       !rawImgMakeThumbBl(installedDigestMode0HookCall, installedDigestMode0CallAddress,
+                          installedDigestHookAddress))
+        return false;
+
+    rawImgBackendAddress = backendAddress;
+    rawImgRawFactoryVtablePtr = command45HandlerAddress +
+        (u32)(rawImgRawFactoryVtable - rawImgDiagPatch);
+    rawImgRawFactoryOpenPtr = command45HandlerAddress +
+        (u32)(rawImgRawFactoryOpen - rawImgDiagPatch) + 1;
+    rawImgRawFactoryReleasePtr = command45HandlerAddress +
+        (u32)(rawImgRawFactoryRelease - rawImgDiagPatch) + 1;
+    rawImgBackendTitleIdLow = descriptor->titleIdLow;
+    rawImgBackendTitleIdHigh = descriptor->titleIdHigh;
+    rawImgBackendRawFileVtablePtr = backendAddress + 4;
+    rawImgBackendRawFileObjectVtablePtr = backendAddress + 4;
+    rawImgBackendInnerReadPtr = backendAddress +
+        (u32)(rawImgBackendInnerRead - rawImgBackendPatch) + 1;
+    rawImgBackendNcchOffset = descriptor->ncchOffset;
+    rawImgBackendNcchSize = descriptor->ncchSize;
+    rawImgBackendExtendedReadPtr = backendAddress +
+        (u32)(rawImgBackendRead - rawImgBackendPatch) + 1;
+    rawImgBackendSpecialReadPtr = command45HandlerAddress +
+        (u32)(rawImgRawFactoryOpenFailed - rawImgDiagPatch) + 1;
+    rawImgBackendReadContinuePtr = command45HandlerAddress +
+        (u32)(rawImgRawFileReadContinue - rawImgDiagPatch) + 1;
+    rawImgBackendGetSizePtr = command45HandlerAddress +
+        (u32)(rawImgRawFileGetSize - rawImgDiagPatch) + 1;
+    memcpy(pos + backendOffset, rawImgBackendPatch, rawImgBackendPatchSize);
+    memcpy(pos + primaryOffset, rawImgDiagPatch, rawImgDiagPatchSize);
+    memcpy(pos + openCaptureOffset, openHookCall, sizeof(openHookCall));
+    memcpy(pos + installedStatePostInitOffset, installedStateHookCall,
+           sizeof(installedStateHookCall));
+    memcpy(pos + contentSizeCompareOffset, contentSizeCompareHookCall,
+           sizeof(contentSizeCompareHookCall));
+    memcpy(pos + installedContentCheckOffset, installedContentHookCall,
+           sizeof(installedContentHookCall));
+    memcpy(pos + installedDigestMode1CallOffset, installedDigestMode1HookCall,
+           sizeof(installedDigestMode1HookCall));
+    memcpy(pos + installedDigestMode0CallOffset, installedDigestMode0HookCall,
+           sizeof(installedDigestMode0HookCall));
+    return true;
+}
 
 u8 *getProcess9Info(u8 *pos, u32 size, u32 *process9Size, u32 *process9MemAddr)
 {
@@ -361,6 +718,24 @@ u32 patchFirmlaunches(u8 *pos, u32 size, u32 process9MemAddr)
     //Look for firmlaunch code
     static const u8 pattern[] = {0xE2, 0x20, 0x20, 0x90};
 
+    // Detect and validate the raw container while the boot-time FatFS mount is
+    // available.  A supported Process9 receives the fixed raw NCCH backend;
+    // unsupported builds and missing images retain the untouched official path.
+    RawImageDescriptor rawImageDescriptor;
+    bool rawImageFound = rawImgDetect(&rawImageDescriptor);
+    bool rawImageDiagnosticInstalled = rawImageFound &&
+        rawImgInstallNcchFileDiagnostic(pos, size, process9MemAddr,
+                                        &rawImageDescriptor);
+    rawImgWriteDescriptorLog(&rawImageDescriptor, rawImageFound, rawImageDiagnosticInstalled);
+
+    if(rawImageFound && !rawImageDiagnosticInstalled)
+    {
+        static const char diagnosticError[] =
+            "state=official-fallback-diagnostic-unsupported\n";
+        fileWrite(diagnosticError, "sdmc:/luma/logs/rawimg-backend-diag.txt",
+                  sizeof(diagnosticError) - 1);
+    }
+
     u32 pathLen;
     for(pathLen = 0; pathLen < sizeof(launchedPath)/2 && launchedPath[pathLen] != 0; pathLen++);
 
@@ -371,6 +746,9 @@ u32 patchFirmlaunches(u8 *pos, u32 size, u32 process9MemAddr)
     if(off == NULL) return 1;
 
     off -= 0x13;
+
+    if(off + rebootPatchSize > pos + size)
+        return 1;
 
     //Firmlaunch function offset - offset in BLX opcode (A4-16 - Arm DDI 0100E) + 1
     u32 fOpenOffset = (u32)(off + 9 - (-((*(u32 *)off & 0x00FFFFFF) << 2) & (0xFFFFFF << 2)) - pos + process9MemAddr);

@@ -124,6 +124,11 @@ void initSystem(void)
 
     // ROSALINA HACKJOB BEGIN
     // NORMAL APPS SHOULD NOT DO THIS, EVER
+    // Capture and retain the fixed raw image before HOME asks FS for the
+    // synthetic title's donorless internal NCCH archive.  The menu remains
+    // available for diagnostics/retry if preparation fails.
+    MiscellaneousMenu_AutoPrepareRawImageBridge();
+
     srvSetBlockingPolicy(true); // GetServiceHandle nonblocking if service port is full
 }
 

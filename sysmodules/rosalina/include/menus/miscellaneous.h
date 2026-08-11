@@ -38,3 +38,8 @@ void MiscellaneousMenu_InputRedirection(void);
 void MiscellaneousMenu_UpdateTimeDateNtp(void);
 void MiscellaneousMenu_NullifyUserTimeOffset(void);
 void MiscellaneousMenu_DumpDspFirm(void);
+bool MiscellaneousMenu_AutoPrepareRawImageBridge(void);
+void MiscellaneousMenu_ArmRawImageTest(void);
+void MiscellaneousMenu_ClearPxiTrace(void);
+void MiscellaneousMenu_DumpPxiTrace(void);
+Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped);

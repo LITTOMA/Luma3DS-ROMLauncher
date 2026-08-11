@@ -11,6 +11,8 @@ This is part of 3ds_pxi, which is licensed under the MIT license (see LICENSE fo
 
 #include "sender.h"
 #include "PXI.h"
+#include "trace.h"
+#include "raw_program.h"
 
 Result sendPXICmdbuf(Handle *additionalHandle, u32 serviceId, u32 *buffer)
 {
@@ -118,9 +120,25 @@ void sender(void)
                 else
                     sessionManager.pendingArm9Commands++;
 
+                bool arm9ServiceBusy = false;
+                for(u32 j = 0; j < 10; j++)
+                    if(j != i && sessionManager.sessionData[j].state == STATE_SENT_TO_ARM9 &&
+                       sessionManager.sessionData[j].arm9ServiceId == data->arm9ServiceId)
+                    {
+                        arm9ServiceBusy = true;
+                        break;
+                    }
+
+                if(arm9ServiceBusy)
+                {
+                    if(!sessionManager.sendingDisabled)
+                        sessionManager.pendingArm9Commands--;
+                    continue;
+                }
+
                 RecursiveLock_Lock(&data->lock);
                 data->state = STATE_SENT_TO_ARM9;
-                res = sendPXICmdbuf(&terminationRequestedEvent, i, data->buffer);
+                res = sendPXICmdbuf(&terminationRequestedEvent, data->arm9ServiceId, data->buffer);
                 RecursiveLock_Unlock(&data->lock);
 
                 if(R_FAILED(res))
@@ -194,6 +212,23 @@ void sender(void)
                 if(bufSize > 0x100) svcBreak(USERBREAK_PANIC);
                 memcpy(cmdbuf, data->buffer, bufSize);
 
+                // AM title/ticket-list payloads are PXI buffers, while their
+                // valid-entry counts are normal response words.  Force those
+                // words at the final ARM11 IPC boundary after every physical
+                // buffer operation/backdoor has completed.
+                if(data->virtualTitleReplyAugmented && data->arm9ServiceId == 7 &&
+                   (data->requestCommandId == 1 || data->requestCommandId == 2 ||
+                    data->requestCommandId == 0x0E || data->requestCommandId == 0x0F))
+                {
+                    cmdbuf[2] = data->virtualTitleResponseCount;
+                    PxiTrace_RecordFinalReply(
+                        sessionId, cmdbuf,
+                        data->tracePxiBufferTables, data->tracePxiBufferSizes
+                    );
+                }
+                data->virtualTitleReplyAugmented = false;
+                data->virtualTitleResponseCount = 0;
+
                 releaseStaticBuffers(&data->usedStaticBuffers, 4);
 
                 data->state = STATE_IDLE;
@@ -211,6 +246,36 @@ void sender(void)
 
                 if(data->state != STATE_IDLE) svcBreak(USERBREAK_PANIC);
 
+                // pxi:dev custom commands used by Rosalina to retrieve the in-memory trace.
+                // Handle these locally: forwarding them to Process9 would make them fail.
+                if(serviceId == 6 &&
+                   (RawProgram_HandleLocalCommand(cmdbuf) ||
+                    PxiTrace_HandleLocalCommand(cmdbuf)))
+                {
+                    replyTarget = data->handle;
+                    RecursiveLock_Unlock(&data->lock);
+                    break;
+                }
+
+                data->arm9ServiceId = serviceId;
+                if(serviceId == 6 && (cmdbuf[0] >> 16) == PXI_TRACE_CMD_RAWIMG_DIAG)
+                {
+                    // PxiFS services have one official long-lived session, so
+                    // route the raw-image control request from pxi:dev through
+                    // FSPXI.  The five words are action, NCCH offset and size.
+                    if(cmdbuf[0] != IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 5, 0))
+                    {
+                        cmdbuf[0] = IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 1, 0);
+                        cmdbuf[1] = (Result)-1;
+                        replyTarget = data->handle;
+                        RecursiveLock_Unlock(&data->lock);
+                        break;
+                    }
+
+                    data->arm9ServiceId = 1; // PxiFS0 on the ARM9 transport
+                    cmdbuf[0] = IPC_MakeHeader(0x45, 5, 0);
+                }
+
                 if(!(serviceId == 0 && (cmdbuf[0] >> 16) == 5)) //if not pxi:mc 5
                     sessionManager.latest_PXI_MC5_val = 0;
                 else if((u8)(cmdbuf[1]) != 0)
@@ -227,6 +292,34 @@ void sender(void)
 
                 u32 bufSize = 4 * ((cmdbuf[0] & 0x3F) + ((cmdbuf[0] & 0xFC0) >> 6) + 1);
                 if(bufSize > 0x100) svcBreak(USERBREAK_PANIC);
+                data->requestCommandId = cmdbuf[0] >> 16;
+                data->requestParam1 = bufSize >= 2 * sizeof(u32) ? cmdbuf[1] : 0;
+                data->requestParam2 = bufSize >= 3 * sizeof(u32) ? cmdbuf[2] : 0;
+                data->requestParam3 = bufSize >= 4 * sizeof(u32) ? cmdbuf[3] : 0;
+
+                // Raw titles retain the official SD media identity.  Process9
+                // diverts only the matching InstalledTitleState's NCCH source.
+                data->traceReply = PxiTrace_RecordRequest(
+                    serviceId, cmdbuf, data->tracePxiBufferTables, data->tracePxiBufferSizes
+                );
+
+                if(PxiTrace_HandleVirtualTitleInfo(
+                       serviceId, cmdbuf,
+                       data->tracePxiBufferTables, data->tracePxiBufferSizes))
+                {
+                    if(data->traceReply)
+                    {
+                        PxiTrace_RecordReply(
+                            serviceId, cmdbuf,
+                            data->tracePxiBufferTables, data->tracePxiBufferSizes
+                        );
+                        data->traceReply = false;
+                    }
+                    replyTarget = data->handle;
+                    RecursiveLock_Unlock(&data->lock);
+                    break;
+                }
+
                 memcpy(data->buffer, cmdbuf, bufSize);
 
                 data->state = STATE_RECEIVED_FROM_ARM11;

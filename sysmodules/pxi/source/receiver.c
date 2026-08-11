@@ -10,13 +10,30 @@ This is part of 3ds_pxi, which is licensed under the MIT license (see LICENSE fo
 
 #include "receiver.h"
 #include "PXI.h"
+#include "trace.h"
 
 static inline void receiveFromArm9(void)
 {
-    u32 serviceId = PXIReceiveWord();
+    u32 arm9ServiceId = PXIReceiveWord();
+    u32 serviceId = arm9ServiceId;
+
+    // A pxi:dev raw-image diagnostic request is deliberately routed through
+    // the already-open PxiFS0 transport.  Resolve that physical reply back to
+    // the logical pxi:dev session.  The sender prevents two outstanding
+    // requests from sharing an ARM9 service ID.
+    if(arm9ServiceId < 10 &&
+       (sessionManager.sessionData[serviceId].state != STATE_SENT_TO_ARM9 ||
+        sessionManager.sessionData[serviceId].arm9ServiceId != arm9ServiceId))
+    {
+        for(serviceId = 0; serviceId < 10; serviceId++)
+            if(sessionManager.sessionData[serviceId].state == STATE_SENT_TO_ARM9 &&
+               sessionManager.sessionData[serviceId].arm9ServiceId == arm9ServiceId)
+                break;
+    }
 
     //The offcical implementation can return 0xD90043FA
-    if(((serviceId >= 10)) || (sessionManager.sessionData[serviceId].state != STATE_SENT_TO_ARM9))
+    if(arm9ServiceId >= 10 || serviceId >= 10 ||
+       sessionManager.sessionData[serviceId].state != STATE_SENT_TO_ARM9)
         svcBreak(USERBREAK_PANIC);
 
     sessionManager.receivedServiceId = serviceId;
@@ -30,6 +47,29 @@ static inline void receiveFromArm9(void)
 
     buf[0] = replyHeader;
     PXIReceiveBuffer(buf + 1, replySizeWords - 1);
+
+    sessionManager.sessionData[serviceId].virtualTitleResponseCount =
+        PxiTrace_AugmentVirtualTitleReply(
+        serviceId,
+        sessionManager.sessionData[serviceId].requestCommandId,
+        sessionManager.sessionData[serviceId].requestParam1,
+        sessionManager.sessionData[serviceId].requestParam2,
+        sessionManager.sessionData[serviceId].requestParam3,
+        buf,
+        sessionManager.sessionData[serviceId].tracePxiBufferTables,
+        sessionManager.sessionData[serviceId].tracePxiBufferSizes
+    );
+    sessionManager.sessionData[serviceId].virtualTitleReplyAugmented =
+        sessionManager.sessionData[serviceId].virtualTitleResponseCount != 0;
+    if(sessionManager.sessionData[serviceId].traceReply)
+    {
+        PxiTrace_RecordReply(
+            serviceId, buf,
+            sessionManager.sessionData[serviceId].tracePxiBufferTables,
+            sessionManager.sessionData[serviceId].tracePxiBufferSizes
+        );
+        sessionManager.sessionData[serviceId].traceReply = false;
+    }
     sessionManager.sessionData[serviceId].state = STATE_RECEIVED_FROM_ARM9;
     RecursiveLock_Unlock(&sessionManager.sessionData[serviceId].lock);
 

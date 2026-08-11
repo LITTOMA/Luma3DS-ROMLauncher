@@ -25,6 +25,16 @@ typedef struct SessionData
 
     Handle handle;
     u32 usedStaticBuffers;
+    bool traceReply;
+    u32 arm9ServiceId;
+    u32 tracePxiBufferTables[4];
+    u32 tracePxiBufferSizes[4];
+    u32 requestCommandId;
+    u32 requestParam1;
+    u32 requestParam2;
+    u32 requestParam3;
+    bool virtualTitleReplyAugmented;
+    u32 virtualTitleResponseCount;
 
     RecursiveLock lock;
 } SessionData;

@@ -41,6 +41,43 @@
 static Firm *firm = (Firm *)0x20001000;
 u32 firmProtoVersion = 0;
 
+static void dumpProcess9ForRawImageResearch(const u8 *process9Offset, u32 process9Size,
+                                            u32 process9MemAddr, u32 firmVersion)
+{
+    static const char binaryPath[] = "sdmc:/luma/logs/process9.bin";
+    static const char infoPath[] = "sdmc:/luma/logs/process9-info.txt";
+
+    // This diagnostic build should not rewrite the dump on every boot.
+    if(getFileSize(binaryPath) == process9Size)
+        return;
+
+    createDir("sdmc:/luma/logs");
+    if(!fileWrite(process9Offset, binaryPath, process9Size))
+        return;
+
+    char info[384];
+    int infoSize = sprintf(
+        info,
+        "Luma3DS raw-image Process9 dump v1\n"
+        "state=decrypted-before-luma-patches\n"
+        "model=%s\n"
+        "firm_version=0x%08lx\n"
+        "process9_load_address=0x%08lx\n"
+        "process9_size=0x%08lx\n"
+        "process9_firm_offset=0x%08lx\n"
+        "arm9_section_address=0x%08lx\n"
+        "arm9_section_firm_offset=0x%08lx\n",
+        ISN3DS ? "N3DS" : "O3DS",
+        firmVersion,
+        process9MemAddr,
+        process9Size,
+        (u32)(process9Offset - (const u8 *)firm),
+        (u32)firm->section[2].address,
+        firm->section[2].offset
+    );
+    fileWrite(info, infoPath, (u32)infoSize);
+}
+
 static __attribute__((noinline)) bool overlaps(u32 as, u32 ae, u32 bs, u32 be)
 {
     if(as <= bs && bs <= ae)
@@ -573,6 +610,8 @@ u32 patchNativeFirm(u32 firmVersion, FirmwareSource nandType, bool loadFromStora
     u32 process9Size,
         process9MemAddr;
     u8 *process9Offset = getProcess9Info(arm9Section, firm->section[2].size, &process9Size, &process9MemAddr);
+
+    dumpProcess9ForRawImageResearch(process9Offset, process9Size, process9MemAddr, firmVersion);
 
     u32 kernel9Size = (u32)(process9Offset - arm9Section) - sizeof(Cxi) - 0x200,
         ret = 0;
