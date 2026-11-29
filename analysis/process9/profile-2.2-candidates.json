@@ -1,0 +1,85 @@
+{
+  "sha256": "4432CE89A3E78FAFF3F2FFD578783C923B16FD19D33C22B546660C52A4355B92",
+  "size": 413164,
+  "samples": [
+    "2.2.0-4-J-OLD"
+  ],
+  "representative": "2.2.0-4-J-OLD",
+  "baseAddress": "0x08030000",
+  "allCandidatesUnique": true,
+  "profileShape": "single-vtable-helper",
+  "candidates": {
+    "allocator": [
+      "0x08068DAC"
+    ],
+    "noopRelease": [
+      "0x080555A8"
+    ],
+    "openCapture": [
+      "0x0807541C"
+    ],
+    "statePostInit": [
+      "0x08065012"
+    ],
+    "stateContinuation": [
+      "0x0806502C"
+    ],
+    "contentSizeCompare": [
+      "0x0804953C"
+    ],
+    "contentCheck": [
+      "0x08049412"
+    ],
+    "digestHelper": [
+      "0x080495D2"
+    ],
+    "digestMode1": [],
+    "digestMode0": [],
+    "digestVtableMode1": [
+      "0x08091704"
+    ],
+    "command45": [
+      "0x08089814"
+    ],
+    "backend": [
+      "0x08092B1C"
+    ]
+  },
+  "variants": {
+    "allocator": [
+      "legacy-2x"
+    ],
+    "noopRelease": [
+      "legacy-2x"
+    ],
+    "openCapture": [
+      "legacy-2x"
+    ],
+    "statePostInit": [
+      "legacy-2x"
+    ],
+    "stateContinuation": [
+      "legacy-2x"
+    ],
+    "contentSizeCompare": [
+      "legacy-2x"
+    ],
+    "contentCheck": [
+      "legacy-2x"
+    ],
+    "digestHelper": [
+      "legacy-2x-single-mode"
+    ],
+    "digestMode1": [],
+    "digestMode0": [],
+    "digestVtableMode1": [
+      "direct-helper-pointer"
+    ],
+    "command45": [
+      "legacy-2x-15C-plus-shared"
+    ],
+    "backend": [
+      "zero-80"
+    ]
+  }
+}

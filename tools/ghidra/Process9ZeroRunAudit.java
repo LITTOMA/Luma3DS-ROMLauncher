@@ -14,12 +14,14 @@ public class Process9ZeroRunAudit extends GhidraScript {
     @Override
     protected void run() throws Exception {
         String[] args = getScriptArgs();
-        if (args.length != 1) {
-            throw new IllegalArgumentException("usage: Process9ZeroRunAudit.java <output-file>");
+        if (args.length != 1 && args.length != 4) {
+            throw new IllegalArgumentException(
+                "usage: Process9ZeroRunAudit.java <output-file> [start end min-length]");
         }
 
-        Address start = toAddr("08028000");
-        Address end = toAddr("08095A00");
+        Address start = args.length == 4 ? toAddr(args[1]) : currentProgram.getMinAddress();
+        Address end = args.length == 4 ? toAddr(args[2]) : currentProgram.getMaxAddress().add(1);
+        int minimum = args.length == 4 ? parseLength(args[3]) : MIN_RUN;
         try (PrintWriter out = new PrintWriter(new File(args[0]), "UTF-8")) {
             Address at = start;
             while (at.compareTo(end) < 0) {
@@ -32,7 +34,7 @@ public class Process9ZeroRunAudit extends GhidraScript {
                     at = at.add(1);
                 }
                 long length = at.subtract(runStart);
-                if (length < MIN_RUN) {
+                if (length < minimum) {
                     continue;
                 }
                 int refs = 0;
@@ -48,5 +50,15 @@ public class Process9ZeroRunAudit extends GhidraScript {
             }
         }
         println("Process9 zero-run audit written");
+    }
+
+    private int parseLength(String value) {
+        String normalized = value.startsWith("0x") || value.startsWith("0X") ?
+            value.substring(2) : value;
+        int result = Integer.parseUnsignedInt(normalized, 16);
+        if (result <= 0 || result > 0x10000) {
+            throw new IllegalArgumentException("invalid minimum length: " + value);
+        }
+        return result;
     }
 }

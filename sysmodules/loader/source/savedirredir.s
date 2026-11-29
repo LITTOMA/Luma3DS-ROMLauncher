@@ -25,21 +25,84 @@ savedirRedirPatchSubstitutedDirectory:
 savedirRedirPatchHookDirectory:
     .word   0xdead1003
 
+.global savedirRedirPatchCreateFile
+savedirRedirPatchCreateFile:
+    b       savedirCreateFile
+.global savedirRedirPatchSubstitutedCreateFile
+savedirRedirPatchSubstitutedCreateFile:
+    .word   0xdead1004
+.global savedirRedirPatchHookCreateFile
+savedirRedirPatchHookCreateFile:
+    .word   0xdead1005
+
+.global savedirRedirPatchDeleteFile
+savedirRedirPatchDeleteFile:
+    b       savedirDeleteFile
+.global savedirRedirPatchSubstitutedDeleteFile
+savedirRedirPatchSubstitutedDeleteFile:
+    .word   0xdead1006
+.global savedirRedirPatchHookDeleteFile
+savedirRedirPatchHookDeleteFile:
+    .word   0xdead1007
+
+.global savedirRedirPatchCreateDirectory
+savedirRedirPatchCreateDirectory:
+    b       savedirCreateDirectory
+.global savedirRedirPatchSubstitutedCreateDirectory
+savedirRedirPatchSubstitutedCreateDirectory:
+    .word   0xdead1008
+.global savedirRedirPatchHookCreateDirectory
+savedirRedirPatchHookCreateDirectory:
+    .word   0xdead1009
+
+.global savedirRedirPatchDeleteDirectory
+savedirRedirPatchDeleteDirectory:
+    b       savedirDeleteDirectory
+.global savedirRedirPatchSubstitutedDeleteDirectory
+savedirRedirPatchSubstitutedDeleteDirectory:
+    .word   0xdead100a
+.global savedirRedirPatchHookDeleteDirectory
+savedirRedirPatchHookDeleteDirectory:
+    .word   0xdead100b
+
 savedirOpenFile:
     adr     r12, savedirRedirPatchSubstitutedFile
-    b       savedirRedirectPath
+    b       savedirRedirectPathR1
 
 savedirOpenDirectory:
     adr     r12, savedirRedirPatchSubstitutedDirectory
+
+savedirRedirectPathR1:
+    stmfd   sp!, {r0-r12, lr}
+    mov     r5, #4
+    ldr     r0, [sp, #4]
+    b       savedirRedirectPath
+
+savedirCreateFile:
+    adr     r12, savedirRedirPatchSubstitutedCreateFile
+    b       savedirRedirectPathR0
+
+savedirDeleteFile:
+    adr     r12, savedirRedirPatchSubstitutedDeleteFile
+    b       savedirRedirectPathR0
+
+savedirCreateDirectory:
+    adr     r12, savedirRedirPatchSubstitutedCreateDirectory
+    b       savedirRedirectPathR0
+
+savedirDeleteDirectory:
+    adr     r12, savedirRedirPatchSubstitutedDeleteDirectory
+
+savedirRedirectPathR0:
+    stmfd   sp!, {r0-r12, lr}
+    mov     r5, #0
+    ldr     r0, [sp, #0]
 
 savedirRedirectPath:
     @ r12 is deliberately saved in place of the caller's scratch r12.  It is
     @ the trampoline that executes the substituted instruction and branches
     @ back to the original function at +4.
-    stmfd   sp!, {r0-r12, lr}
-
     @ Only rewrite UTF-16 paths beginning with "data:".
-    ldr     r0, [sp, #4]
     adr     r1, savedirDataMount
     mov     r2, #5
 savedirCompareMount:
@@ -69,7 +132,8 @@ savedirCopyPrefix:
 
 savedirAppendSuffix:
     @ Recover the original UTF-16 path and advance past its mount colon.
-    ldr     r1, [sp, #0x404]
+    add     r1, sp, #0x400
+    ldr     r1, [r1, r5]
 savedirFindColon:
     ldrh    r2, [r1], #2
     cmp     r2, #0x3a
@@ -102,8 +166,11 @@ savedirTerminatePath:
 
 savedirInvokeOriginal:
     @ Invoke the complete original SDK function with only r1 replaced.
-    ldr     r0, [sp, #0x400]
-    mov     r1, sp
+    cmp     r5, #0
+    moveq   r0, sp
+    ldreq   r1, [sp, #0x404]
+    ldrne   r0, [sp, #0x400]
+    movne   r1, sp
     ldr     r2, [sp, #0x408]
     ldr     r3, [sp, #0x40c]
     ldr     r12, [sp, #0x430]
@@ -132,7 +199,7 @@ savedirDataMount:
 
 .global savedirRedirPatchCustomPath
 savedirRedirPatchCustomPath:
-    .ascii  "data:/luma/roms/saves/"
+    .ascii  "data:/luma/saves/"
 .global savedirRedirPatchTitleId
 savedirRedirPatchTitleId:
     .ascii  "0000000000000000\0"

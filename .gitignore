@@ -32,6 +32,9 @@ analysis/**/*.txt
 analysis/**/GhidraProjects
 analysis/ghidra
 analysis/**/exefs
+# Per-version firmware workspaces contain generated metadata with local paths
+# and hashes for proprietary inputs.  Keep only the curated summaries above.
+analysis/firmware/
 
 Luma3DS*.zip
 hbmenu.zip

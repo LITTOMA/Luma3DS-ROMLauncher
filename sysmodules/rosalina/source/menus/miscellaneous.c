@@ -499,8 +499,10 @@ void MiscellaneousMenu_DumpDspFirm(void)
 }
 
 static PxiTraceRecord pxiTraceRecords[PXI_TRACE_RECORD_CAPACITY];
-#define RAWIMG_FILE_POOL_CAPACITY 1
+#define RAWIMG_FILE_POOL_CAPACITY RAW_PROGRAM_MAX_ENTRIES
+#define RAWIMG_DIRECTORY_BATCH 8
 static IFile rawImgHeldFiles[RAWIMG_FILE_POOL_CAPACITY] = {0};
+static u32 rawImgHeldCount;
 static u32 rawImgAutoPrepareStage;
 static u32 rawImgAutoPrepareIndex;
 static u32 rawImgAutoPrepareCaptured;
@@ -544,15 +546,14 @@ static Result MiscellaneousMenu_CreateDirectoryIfNeeded(FS_Archive archive, cons
     return (u32)res == 0xC82044BE ? 0 : res;
 }
 
-#define RAWIMG_MENU_PRIMARY_PATH  "/luma/roms/boot.3ds"
-#define RAWIMG_MENU_CXI_PATH      "/luma/roms/boot.cxi"
-#define RAWIMG_SAVE_DIRECTORY     "/luma/roms/saves"
+#define RAWIMG_ROM_DIRECTORY      "/games"
+#define RAWIMG_SAVE_DIRECTORY     "/luma/saves"
 #define RAWIMG_SAVE_ACTIVE_PATH   RAWIMG_SAVE_DIRECTORY "/.active"
 #define RAWIMG_MENU_TEST_TAG      0x49574152U /* "RAWI" */
 
 typedef struct
 {
-    const char *path;
+    char path[256];
     u64 fileSize;
     u64 ncchOffset;
     u64 ncchSize;
@@ -562,20 +563,9 @@ typedef struct
     bool isNcsd;
 } RawImageMenuInfo;
 
-static RawImageMenuInfo rawImgHeldInfo;
-static bool rawImgHeldInfoValid;
-
-static bool MiscellaneousMenu_RawImageInfoMatches(const RawImageMenuInfo *a,
-                                                   const RawImageMenuInfo *b)
-{
-    return a->fileSize == b->fileSize &&
-           a->ncchOffset == b->ncchOffset &&
-           a->ncchSize == b->ncchSize &&
-           a->titleIdLow == b->titleIdLow &&
-           a->titleIdHigh == b->titleIdHigh &&
-           a->partitionIndex == b->partitionIndex &&
-           a->isNcsd == b->isNcsd && strcmp(a->path, b->path) == 0;
-}
+static RawImageMenuInfo rawImgHeldInfo[RAWIMG_FILE_POOL_CAPACITY];
+static RawImageMenuInfo rawImgDetectedInfo[RAWIMG_FILE_POOL_CAPACITY];
+static FS_DirectoryEntry rawImgDirectoryEntries[RAWIMG_DIRECTORY_BATCH];
 
 static u32 MiscellaneousMenu_ReadLe32(const u8 *p)
 {
@@ -631,7 +621,8 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
         if(!MiscellaneousMenu_GetNcchSize(header, fileSize, &ncchSize))
             goto cleanup;
 
-        info->path = path;
+        strncpy(info->path, path, sizeof(info->path) - 1);
+        info->path[sizeof(info->path) - 1] = 0;
         info->fileSize = fileSize;
         info->ncchOffset = 0;
         info->ncchSize = ncchSize;
@@ -663,7 +654,8 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
         if(!MiscellaneousMenu_GetNcchSize(header, partitionSize, &ncchSize))
             continue;
 
-        info->path = path;
+        strncpy(info->path, path, sizeof(info->path) - 1);
+        info->path[sizeof(info->path) - 1] = 0;
         info->fileSize = fileSize;
         info->ncchOffset = ncchOffset;
         info->ncchSize = ncchSize;
@@ -680,11 +672,110 @@ cleanup:
     return found;
 }
 
+static u32 MiscellaneousMenu_Utf16Length(const u16 *text)
+{
+    u32 length = 0;
+    while(text[length] != 0)
+        length++;
+    return length;
+}
+
+static bool MiscellaneousMenu_IsRawImageName(const u16 *name)
+{
+    u32 length = MiscellaneousMenu_Utf16Length(name);
+    if(length < 5 || name[length - 4] != '.')
+        return false;
+
+    u16 a = name[length - 3] | 0x20;
+    u16 b = name[length - 2] | 0x20;
+    u16 c = name[length - 1] | 0x20;
+    return (a == '3' && b == 'd' && c == 's') ||
+           (a == 'c' && b == 'x' && c == 'i');
+}
+
+static bool MiscellaneousMenu_HasRawTitleId(const RawImageMenuInfo *infos,
+                                             u32 count,
+                                             const RawImageMenuInfo *candidate)
+{
+    for(u32 i = 0; i < count; i++)
+        if(infos[i].titleIdLow == candidate->titleIdLow &&
+           infos[i].titleIdHigh == candidate->titleIdHigh)
+            return true;
+    return false;
+}
+
+static u32 MiscellaneousMenu_DetectRawImages(RawImageMenuInfo *infos,
+                                              u32 capacity)
+{
+    FS_Archive archive = 0;
+    Handle directory = 0;
+    u32 count = 0;
+    u32 entriesRead = 0;
+    char fileName[240];
+    char path[256];
+
+    memset(infos, 0, capacity * sizeof(*infos));
+    if(R_FAILED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                   fsMakePath(PATH_EMPTY, ""))))
+        return 0;
+    if(R_FAILED(FSUSER_OpenDirectory(&directory, archive,
+                                     fsMakePath(PATH_ASCII,
+                                                RAWIMG_ROM_DIRECTORY))))
+        goto cleanup;
+
+    while(count < capacity &&
+          R_SUCCEEDED(FSDIR_Read(directory, &entriesRead,
+                                 RAWIMG_DIRECTORY_BATCH,
+                                 rawImgDirectoryEntries)) &&
+          entriesRead != 0)
+    {
+        for(u32 i = 0; i < entriesRead && count < capacity; i++)
+        {
+            FS_DirectoryEntry *entry = &rawImgDirectoryEntries[i];
+            if((entry->attributes & 1) != 0 ||
+               !MiscellaneousMenu_IsRawImageName(entry->name))
+                continue;
+
+            int units = utf16_to_utf8((u8 *)fileName, entry->name,
+                                      sizeof(fileName) - 1);
+            if(units < 0 || (u32)units >= sizeof(fileName))
+                continue;
+            fileName[units] = 0;
+
+            u32 nameLength = strlen(fileName);
+            if(sizeof(RAWIMG_ROM_DIRECTORY) + nameLength >= sizeof(path))
+                continue;
+            memcpy(path, RAWIMG_ROM_DIRECTORY,
+                   sizeof(RAWIMG_ROM_DIRECTORY) - 1);
+            path[sizeof(RAWIMG_ROM_DIRECTORY) - 1] = '/';
+            memcpy(path + sizeof(RAWIMG_ROM_DIRECTORY), fileName,
+                   nameLength + 1);
+
+            RawImageMenuInfo candidate;
+            memset(&candidate, 0, sizeof(candidate));
+            if(MiscellaneousMenu_TryRawImage(path, &candidate) &&
+               !MiscellaneousMenu_HasRawTitleId(infos, count, &candidate))
+                infos[count++] = candidate;
+        }
+    }
+
+cleanup:
+    if(directory != 0)
+        FSDIR_Close(directory);
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+    return count;
+}
+
 static bool MiscellaneousMenu_DetectRawImage(RawImageMenuInfo *info)
 {
-    memset(info, 0, sizeof(*info));
-    return MiscellaneousMenu_TryRawImage(RAWIMG_MENU_PRIMARY_PATH, info) ||
-           MiscellaneousMenu_TryRawImage(RAWIMG_MENU_CXI_PATH, info);
+    u32 count = MiscellaneousMenu_DetectRawImages(rawImgDetectedInfo,
+                                                   RAWIMG_FILE_POOL_CAPACITY);
+    if(count != 0)
+        *info = rawImgDetectedInfo[0];
+    else
+        memset(info, 0, sizeof(*info));
+    return count != 0;
 }
 
 static void MiscellaneousMenu_FormatRawTitleId(char titleId[17],
@@ -711,8 +802,8 @@ static void MiscellaneousMenu_ClearRawSaveActiveMarker(void)
     }
 }
 
-static Result MiscellaneousMenu_PrepareRawSaveDirectory(u32 titleIdLow,
-                                                         u32 titleIdHigh)
+static Result MiscellaneousMenu_PrepareRawSaveCatalog(
+    const RawImageMenuInfo *infos, u32 count)
 {
     char titleId[17];
     char titlePath[] = RAWIMG_SAVE_DIRECTORY "/0000000000000000";
@@ -720,10 +811,6 @@ static Result MiscellaneousMenu_PrepareRawSaveDirectory(u32 titleIdLow,
     IFile marker = {0};
     u64 written = 0;
     Result res;
-
-    MiscellaneousMenu_FormatRawTitleId(titleId, titleIdLow, titleIdHigh);
-    memcpy(titlePath + sizeof(titlePath) - sizeof(titleId), titleId,
-           sizeof(titleId));
 
     res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
                              fsMakePath(PATH_EMPTY, ""));
@@ -736,19 +823,34 @@ static Result MiscellaneousMenu_PrepareRawSaveDirectory(u32 titleIdLow,
         res = MiscellaneousMenu_CreateDirectoryIfNeeded(
             archive, RAWIMG_SAVE_DIRECTORY
         );
-    if(R_SUCCEEDED(res))
+    for(u32 i = 0; R_SUCCEEDED(res) && i < count; i++)
+    {
+        MiscellaneousMenu_FormatRawTitleId(titleId, infos[i].titleIdLow,
+                                            infos[i].titleIdHigh);
+        memcpy(titlePath + sizeof(titlePath) - sizeof(titleId), titleId,
+               sizeof(titleId));
         res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, titlePath);
+    }
     if(R_SUCCEEDED(res))
         res = IFile_OpenFromArchive(
             &marker, archive, fsMakePath(PATH_ASCII, RAWIMG_SAVE_ACTIVE_PATH),
             FS_OPEN_CREATE | FS_OPEN_WRITE
         );
     if(R_SUCCEEDED(res))
+        res = IFile_SetSize(&marker, 0);
+    for(u32 i = 0; R_SUCCEEDED(res) && i < count; i++)
+    {
+        MiscellaneousMenu_FormatRawTitleId(titleId, infos[i].titleIdLow,
+                                            infos[i].titleIdHigh);
+        written = 0;
         res = IFile_Write(&marker, &written, titleId, 16, 0);
-    if(R_SUCCEEDED(res) && written != 16)
-        res = (Result)-1;
+        if(R_SUCCEEDED(res) && written != 16)
+            res = (Result)-1;
+    }
     if(R_SUCCEEDED(res))
-        res = IFile_SetSize(&marker, 16);
+        res = IFile_SetSize(&marker, 16 * count);
+    if(R_SUCCEEDED(res))
+        res = IFile_Flush(&marker);
 
     if(marker.handle != 0)
         IFile_Close(&marker);
@@ -757,168 +859,214 @@ static Result MiscellaneousMenu_PrepareRawSaveDirectory(u32 titleIdLow,
     return res;
 }
 
+static void MiscellaneousMenu_MakeRawProgram(RawProgramRecord *record,
+                                              const RawImageMenuInfo *info)
+{
+    memset(record, 0, sizeof(*record));
+    record->magic = RAW_PROGRAM_MAGIC;
+    record->abiVersion = RAW_PROGRAM_ABI_VERSION;
+    record->flags = RAW_PROGRAM_FLAG_ENABLED |
+                    (info->isNcsd ? RAW_PROGRAM_FLAG_NCSD : 0);
+    record->titleIdLow = info->titleIdLow;
+    record->titleIdHigh = info->titleIdHigh;
+    record->mediaType = MEDIATYPE_SD;
+    record->partitionIndex = info->partitionIndex;
+    record->sourceKind = info->isNcsd ? RAW_PROGRAM_SOURCE_NCSD :
+                                       RAW_PROGRAM_SOURCE_CXI;
+    record->fileSizeLow = (u32)info->fileSize;
+    record->fileSizeHigh = (u32)(info->fileSize >> 32);
+    record->ncchOffsetLow = (u32)info->ncchOffset;
+    record->ncchOffsetHigh = (u32)(info->ncchOffset >> 32);
+    record->ncchSizeLow = (u32)info->ncchSize;
+    record->ncchSizeHigh = (u32)(info->ncchSize >> 32);
+    record->titleType = 0x40;
+    record->titleVersion = 0;
+    record->contentDiscriminator = 0;
+}
+
 bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
 {
-    RawImageMenuInfo info;
     RawProgramRecord rawProgram;
     u32 diagnostic[RAWIMG_DIAGNOSTIC_WORDS] = {0};
     IFile newHeldFiles[RAWIMG_FILE_POOL_CAPACITY] = {0};
+    u32 detectedCount;
+    u32 successfulCount = 0;
+    u32 publishedCount = 0;
+    u32 generation = 0;
     Result res = 0;
+
+    // Process9 entries borrow these exact IFile objects until reboot.  A
+    // second menu invocation must never close or replace an active catalog.
+    if(rawImgHeldCount != 0)
+    {
+        rawImgAutoPrepareCaptured = rawImgHeldCount;
+        MiscellaneousMenu_RecordRawImageAutoPrepare(3, rawImgHeldCount, 0,
+                                                     NULL);
+        return true;
+    }
 
     rawImgAutoPrepareCaptured = 0;
     memset(rawImgAutoPrepareSnapshot, 0, sizeof(rawImgAutoPrepareSnapshot));
-    MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0xFFFFFFFF, 0, NULL);
     MiscellaneousMenu_ClearRawSaveActiveMarker();
-    if(!MiscellaneousMenu_DetectRawImage(&info))
+    MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0xFFFFFFFF, 0, NULL);
+    detectedCount = MiscellaneousMenu_DetectRawImages(
+        rawImgDetectedInfo, RAWIMG_FILE_POOL_CAPACITY
+    );
+    if(detectedCount == 0)
     {
-        MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0xFFFFFFFF,
-                                                     (Result)-1, NULL);
-        return false;
-    }
-
-    memset(&rawProgram, 0, sizeof(rawProgram));
-    rawProgram.magic = RAW_PROGRAM_MAGIC;
-    rawProgram.abiVersion = RAW_PROGRAM_ABI_VERSION;
-    rawProgram.flags = RAW_PROGRAM_FLAG_ENABLED |
-                       (info.isNcsd ? RAW_PROGRAM_FLAG_NCSD : 0);
-    rawProgram.titleIdLow = info.titleIdLow;
-    rawProgram.titleIdHigh = info.titleIdHigh;
-    rawProgram.mediaType = MEDIATYPE_SD;
-    rawProgram.partitionIndex = info.partitionIndex;
-    rawProgram.sourceKind = info.isNcsd ? RAW_PROGRAM_SOURCE_BOOT_3DS :
-                                         RAW_PROGRAM_SOURCE_BOOT_CXI;
-    rawProgram.fileSizeLow = (u32)info.fileSize;
-    rawProgram.fileSizeHigh = (u32)(info.fileSize >> 32);
-    rawProgram.ncchOffsetLow = (u32)info.ncchOffset;
-    rawProgram.ncchOffsetHigh = (u32)(info.ncchOffset >> 32);
-    rawProgram.ncchSizeLow = (u32)info.ncchSize;
-    rawProgram.ncchSizeHigh = (u32)(info.ncchSize >> 32);
-    rawProgram.titleType = 0x40;
-    rawProgram.titleVersion = 0;
-    // Keep the official SD ProgramInfo discriminator.  Process9 identifies
-    // the raw title by the exact InstalledTitleState TID, not a private media.
-    rawProgram.contentDiscriminator = 0;
-    res = MiscellaneousMenu_PrepareRawSaveDirectory(info.titleIdLow,
-                                                    info.titleIdHigh);
-    MiscellaneousMenu_RecordRawImageAutoPrepare(10, info.partitionIndex, res,
-                                                 NULL);
-    if(R_FAILED(res))
-    {
-        MiscellaneousMenu_ClearRawSaveActiveMarker();
+        MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0, (Result)-1, NULL);
         return false;
     }
 
     res = PxiTraceClient_GetRawImageDiagnostic(diagnostic);
-    MiscellaneousMenu_RecordRawImageAutoPrepare(2, 0xFFFFFFFF, res, diagnostic);
-    if(R_FAILED(res) || diagnostic[0] != RAWIMG_DIAGNOSTIC_MAGIC)
-    {
-        if(R_SUCCEEDED(res))
-        {
-            res = (Result)-1;
-            MiscellaneousMenu_RecordRawImageAutoPrepare(2, 0xFFFFFFFF,
-                                                         res, diagnostic);
-        }
-        MiscellaneousMenu_ClearRawSaveActiveMarker();
-        return false;
-    }
-
-    // main.c calls this only once during boot.  The menu can call it again;
-    // never close a held handle after Process9 may have moved its object into
-    // an NCCH archive.
-    if(rawImgHeldFiles[0].handle != 0)
-    {
-        rawImgAutoPrepareCaptured = RAWIMG_FILE_POOL_CAPACITY;
-        res = rawImgHeldInfoValid &&
-              MiscellaneousMenu_RawImageInfoMatches(&info, &rawImgHeldInfo) ?
-              PxiTraceClient_SetRawProgram(&rawProgram) : (Result)-1;
-        MiscellaneousMenu_RecordRawImageAutoPrepare(3, info.partitionIndex, res,
-                                                     diagnostic);
-        if(R_FAILED(res)) MiscellaneousMenu_ClearRawSaveActiveMarker();
-        return R_SUCCEEDED(res);
-    }
-
-    MiscellaneousMenu_RecordRawImageAutoPrepare(4, 0xFFFFFFFF, 0,
+    MiscellaneousMenu_RecordRawImageAutoPrepare(2, detectedCount, res,
                                                  diagnostic);
+    if(R_SUCCEEDED(res) && diagnostic[0] != RAWIMG_DIAGNOSTIC_MAGIC)
+        res = (Result)-1;
+    if(R_FAILED(res))
+        goto failure;
+
+    res = PxiTraceClient_BeginRawPrograms(&generation);
+    MiscellaneousMenu_RecordRawImageAutoPrepare(4, detectedCount, res,
+                                                 diagnostic);
+    if(R_FAILED(res))
+        goto failure;
+
     res = PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
-                                         diagnostic);
-    for(u32 i = 0; R_SUCCEEDED(res) && i < RAWIMG_FILE_POOL_CAPACITY; i++)
+                                         0, 0, diagnostic);
+    if(R_FAILED(res))
+        goto failure;
+
+    for(u32 i = 0; i < detectedCount; i++)
     {
-        MiscellaneousMenu_RecordRawImageAutoPrepare(5, i, res, diagnostic);
-        res = PxiTraceClient_RawImageControl(
-            RAWIMG_ACTION_ARM_CAPTURE, 0, 0, diagnostic
-        );
-        if(R_SUCCEEDED(res))
+        const RawImageMenuInfo *info = &rawImgDetectedInfo[i];
+        Result entryRes = 0;
+        u32 catalogIndex = 0;
+
+        // The compact Process9 RawFile performs 32-bit range translation.
+        // FAT32 images normally satisfy this by construction; reject corrupt
+        // NCSD headers explicitly before they reach the ARM9 control ABI.
+        if((info->ncchOffset >> 32) != 0 ||
+           (info->ncchSize >> 32) != 0 || info->ncchSize == 0)
+            entryRes = (Result)-1;
+
+        if(R_SUCCEEDED(entryRes))
         {
-            MiscellaneousMenu_RecordRawImageAutoPrepare(6, i, res, diagnostic);
-            res = IFile_Open(
-                &newHeldFiles[i], ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
-                fsMakePath(PATH_ASCII, info.path), FS_OPEN_READ
+            MiscellaneousMenu_RecordRawImageAutoPrepare(5, i, entryRes,
+                                                         diagnostic);
+            entryRes = PxiTraceClient_RawImageControl(
+                RAWIMG_ACTION_ARM_CAPTURE, 0, 0, info->titleIdLow,
+                info->titleIdHigh, diagnostic
             );
         }
-        if(R_SUCCEEDED(res))
+        if(R_SUCCEEDED(entryRes))
         {
-            MiscellaneousMenu_RecordRawImageAutoPrepare(7, i, res, diagnostic);
-            res = PxiTraceClient_GetRawImageDiagnostic(diagnostic);
+            MiscellaneousMenu_RecordRawImageAutoPrepare(6, i, entryRes,
+                                                         diagnostic);
+            entryRes = IFile_Open(
+                &newHeldFiles[successfulCount], ARCHIVE_SDMC,
+                fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, info->path),
+                FS_OPEN_READ
+            );
         }
-        if(R_SUCCEEDED(res) &&
+        if(R_SUCCEEDED(entryRes))
+        {
+            MiscellaneousMenu_RecordRawImageAutoPrepare(7, i, entryRes,
+                                                         diagnostic);
+            entryRes = PxiTraceClient_GetRawImageDiagnostic(diagnostic);
+        }
+        if(R_SUCCEEDED(entryRes) &&
            (diagnostic[0] != RAWIMG_DIAGNOSTIC_MAGIC ||
             (diagnostic[RAWIMG_DIAG_FLAGS] & 1) != 0 ||
             diagnostic[RAWIMG_DIAG_OUTER] == 0))
-            res = (Result)-1;
-        MiscellaneousMenu_RecordRawImageAutoPrepare(
-            rawImgAutoPrepareStage, i, res, diagnostic
-        );
-        if(R_SUCCEEDED(res))
-            rawImgAutoPrepareCaptured++;
-    }
-
-    if(R_SUCCEEDED(res))
-    {
-        MiscellaneousMenu_RecordRawImageAutoPrepare(
-            8, RAWIMG_FILE_POOL_CAPACITY, res, diagnostic
-        );
-        res = PxiTraceClient_RawImageControl(
-            RAWIMG_ACTION_CONFIGURE, info.ncchOffset, info.ncchSize,
-            diagnostic
-        );
-        MiscellaneousMenu_RecordRawImageAutoPrepare(
-            8, RAWIMG_FILE_POOL_CAPACITY, res, diagnostic
-        );
-    }
-
-    if(R_SUCCEEDED(res))
-    {
-        for(u32 i = 0; i < RAWIMG_FILE_POOL_CAPACITY; i++)
+            entryRes = (Result)-1;
+        if(R_SUCCEEDED(entryRes))
         {
-            rawImgHeldFiles[i] = newHeldFiles[i];
-            newHeldFiles[i].handle = 0;
+            MiscellaneousMenu_RecordRawImageAutoPrepare(8, i, entryRes,
+                                                         diagnostic);
+            entryRes = PxiTraceClient_RawImageControl(
+                RAWIMG_ACTION_CONFIGURE, info->ncchOffset, info->ncchSize,
+                info->titleIdLow, info->titleIdHigh, diagnostic
+            );
         }
-        rawImgHeldInfo = info;
-        rawImgHeldInfoValid = true;
-        res = PxiTraceClient_SetRawProgram(&rawProgram);
-        MiscellaneousMenu_RecordRawImageAutoPrepare(
-            9, RAWIMG_FILE_POOL_CAPACITY, res, diagnostic
-        );
+        if(R_SUCCEEDED(entryRes))
+        {
+            MiscellaneousMenu_MakeRawProgram(&rawProgram, info);
+            entryRes = PxiTraceClient_AddRawProgram(&rawProgram,
+                                                     &catalogIndex);
+        }
+
+        if(R_SUCCEEDED(entryRes))
+        {
+            rawImgHeldInfo[successfulCount] = *info;
+            successfulCount++;
+            rawImgAutoPrepareCaptured = successfulCount;
+            MiscellaneousMenu_RecordRawImageAutoPrepare(9, i, entryRes,
+                                                         diagnostic);
+        }
+        else
+        {
+            PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
+                                           0, 0, diagnostic);
+            if(newHeldFiles[successfulCount].handle != 0)
+                IFile_Close(&newHeldFiles[successfulCount]);
+            MiscellaneousMenu_RecordRawImageAutoPrepare(
+                rawImgAutoPrepareStage, i, entryRes, diagnostic
+            );
+        }
     }
-    else
+
+    if(successfulCount == 0)
+    {
+        res = (Result)-1;
+        goto failure;
+    }
+
+    res = MiscellaneousMenu_PrepareRawSaveCatalog(rawImgHeldInfo,
+                                                   successfulCount);
+    MiscellaneousMenu_RecordRawImageAutoPrepare(10, successfulCount, res,
+                                                 diagnostic);
+    if(R_FAILED(res))
+        goto failure;
+
+    res = PxiTraceClient_CommitRawPrograms(&publishedCount, &generation);
+    if(R_SUCCEEDED(res) && publishedCount != successfulCount)
+        res = (Result)-1;
+    MiscellaneousMenu_RecordRawImageAutoPrepare(9, publishedCount, res,
+                                                 diagnostic);
+    if(R_FAILED(res))
+        goto failure;
+
+    for(u32 i = 0; i < successfulCount; i++)
+    {
+        rawImgHeldFiles[i] = newHeldFiles[i];
+        newHeldFiles[i].handle = 0;
+    }
+    rawImgHeldCount = successfulCount;
+    return true;
+
+failure:
     {
         u32 failedStage = rawImgAutoPrepareStage;
         u32 failedIndex = rawImgAutoPrepareIndex;
-        Result failedResult = res;
         u32 failedSnapshot[RAWIMG_DIAGNOSTIC_WORDS];
         memcpy(failedSnapshot, rawImgAutoPrepareSnapshot,
                sizeof(failedSnapshot));
         PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
-                                       diagnostic);
+                                       0, 0, diagnostic);
+        // Hide every staged record.  Dynamic Process9 entries remain
+        // unreachable and are reclaimed by reboot together with Process9.
+        PxiTraceClient_BeginRawPrograms(NULL);
+        PxiTraceClient_CommitRawPrograms(NULL, NULL);
+        MiscellaneousMenu_ClearRawSaveActiveMarker();
+        for(u32 i = 0; i < RAWIMG_FILE_POOL_CAPACITY; i++)
+            if(newHeldFiles[i].handle != 0)
+                IFile_Close(&newHeldFiles[i]);
         MiscellaneousMenu_RecordRawImageAutoPrepare(
-            failedStage, failedIndex, failedResult, failedSnapshot
+            failedStage, failedIndex, res, failedSnapshot
         );
     }
-
-    for(u32 i = 0; i < RAWIMG_FILE_POOL_CAPACITY; i++)
-        IFile_Close(&newHeldFiles[i]);
-    if(R_FAILED(res)) MiscellaneousMenu_ClearRawSaveActiveMarker();
-    return R_SUCCEEDED(res);
+    return false;
 }
 
 void MiscellaneousMenu_ArmRawImageTest(void)
@@ -992,10 +1140,9 @@ void MiscellaneousMenu_ArmRawImageTest(void)
             Draw_DrawString(
                 10, 30, COLOR_WHITE,
                 "No executable NCCH found.\n\n"
-                "Use one fixed path:\n"
-                RAWIMG_MENU_PRIMARY_PATH "\n"
-                RAWIMG_MENU_CXI_PATH "\n\n"
-                "Copy the image, then reboot."
+                "Copy .3ds or .cxi files directly into:\n"
+                RAWIMG_ROM_DIRECTORY "\n\n"
+                "Subdirectories are not scanned. Reboot after copying."
             );
         }
         else if(!hookReady)
@@ -1097,10 +1244,10 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
     static char line[1024];
     int length = sprintf(
         line,
-            "Luma3DS raw NCCH content provider VTE65 (format v%lu)\n"
+            "Luma3DS raw NCCH content provider VTE66-multi (format v%lu)\n"
             "home_am=virtual-title-injection-enabled media_identity=official-sd\n"
-        "focus=private RawFactory correct-layout; content=ROM save=directory-redirection\n"
-        "autoprep_stage=%lu name=%s index=%lu result=%08lx captured=%lu target=%u snapshot_magic=%08lx snapshot_flags=%08lx snapshot_outer=%08lx\n"
+        "focus=multi-ROM TitleID catalog; content=ROM save=directory-redirection\n"
+        "autoprep_stage=%lu name=%s index=%lu result=%08lx captured=%lu target=%lu snapshot_magic=%08lx snapshot_flags=%08lx snapshot_outer=%08lx\n"
         "rawimg_diag_result=%08lx magic=%08lx flags=%08lx active_outer=%08lx last_result=%08lx ncch_size=%08lx installed_metadata_bypass=raw-content-size-check pool_capacity=%u\n"
         "records=%lu total=%lu dropped=%lu\n"
         "format: seq tick direction service command header words\n\n",
@@ -1108,7 +1255,7 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         rawImgAutoPrepareStage,
         MiscellaneousMenu_GetRawImageAutoPrepareStageName(rawImgAutoPrepareStage),
         rawImgAutoPrepareIndex, (u32)rawImgAutoPrepareResult,
-        rawImgAutoPrepareCaptured, RAWIMG_FILE_POOL_CAPACITY,
+        rawImgAutoPrepareCaptured, rawImgHeldCount,
         rawImgAutoPrepareSnapshot[0],
         rawImgAutoPrepareSnapshot[RAWIMG_DIAG_FLAGS],
         rawImgAutoPrepareSnapshot[RAWIMG_DIAG_OUTER],
@@ -1120,6 +1267,22 @@ Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped)
         RAWIMG_FILE_POOL_CAPACITY, count, total, dropped
     );
     res = MiscellaneousMenu_WritePxiTraceLine(&file, line, (u32)length);
+
+    for(u32 i = 0; R_SUCCEEDED(res) && i < rawImgHeldCount; i++)
+    {
+        const RawImageMenuInfo *info = &rawImgHeldInfo[i];
+        length = sprintf(
+            line,
+            "catalog[%lu] tid=%08lx%08lx container=%s partition=%lu "
+            "offset=%08lx size=%08lx path=%s\n",
+            i, info->titleIdHigh, info->titleIdLow,
+            info->isNcsd ? "NCSD" : "CXI", info->partitionIndex,
+            (u32)info->ncchOffset, (u32)info->ncchSize, info->path
+        );
+        res = MiscellaneousMenu_WritePxiTraceLine(&file, line, (u32)length);
+    }
+    if(R_SUCCEEDED(res) && rawImgHeldCount != 0)
+        res = MiscellaneousMenu_WritePxiTraceLine(&file, "\n", 1);
 
     for(u32 i = 0; R_SUCCEEDED(res) && i < count; i++)
     {

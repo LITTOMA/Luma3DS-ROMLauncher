@@ -21,7 +21,10 @@
 Result PxiTraceClient_Get(PxiTraceRecord *records, u32 maxRecords, u32 *count, u32 *total, u32 *dropped);
 Result PxiTraceClient_Clear(void);
 Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
+                                      u32 titleIdLow, u32 titleIdHigh,
                                       u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS]);
 Result PxiTraceClient_GetRawImageDiagnostic(u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS]);
-Result PxiTraceClient_SetRawProgram(RawProgramRecord *record);
-Result PxiTraceClient_GetRawProgram(RawProgramRecord *record);
+Result PxiTraceClient_BeginRawPrograms(u32 *generation);
+Result PxiTraceClient_AddRawProgram(RawProgramRecord *record, u32 *index);
+Result PxiTraceClient_CommitRawPrograms(u32 *count, u32 *generation);
+Result PxiTraceClient_GetRawProgram(u32 index, RawProgramRecord *record);

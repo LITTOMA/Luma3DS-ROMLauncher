@@ -48,164 +48,6 @@
 extern u16 launchedPath[];
 extern u32 firmProtoVersion;
 
-#define RAWIMG_PRIMARY_PATH  "sdmc:/luma/roms/boot.3ds"
-#define RAWIMG_CXI_PATH      "sdmc:/luma/roms/boot.cxi"
-
-typedef struct
-{
-    const char *path;
-    u32 fileSize;
-    u32 ncchOffset;
-    u32 ncchSize;
-    u32 titleIdLow;
-    u32 titleIdHigh;
-    u32 partitionIndex;
-    bool isNcsd;
-} RawImageDescriptor;
-
-static u32 rawImgReadLe32(const u8 *p)
-{
-    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
-}
-
-static bool rawImgHeaderIsExecutableNcch(const u8 *header)
-{
-    return memcmp(header + 0x100, "NCCH", 4) == 0 &&
-           rawImgReadLe32(header + 0x180) != 0 &&
-           (rawImgReadLe32(header + 0x118) != 0 || rawImgReadLe32(header + 0x11C) != 0);
-}
-
-static bool rawImgGetNcchSize(const u8 *header, u32 availableSize, u32 *ncchSize)
-{
-    u32 mediaUnitShift = 9 + header[0x18E];
-    u32 mediaUnits = rawImgReadLe32(header + 0x104);
-
-    if(mediaUnitShift >= 32 || mediaUnits == 0 || mediaUnits > (availableSize >> mediaUnitShift))
-        return false;
-
-    *ncchSize = mediaUnits << mediaUnitShift;
-    return *ncchSize >= 0x200;
-}
-
-static bool rawImgTryPath(const char *path, RawImageDescriptor *descriptor)
-{
-    u8 header[0x200];
-    u32 fileSize = getFileSize(path);
-
-    if(fileSize < sizeof(header) || fileReadAt(header, path, 0, sizeof(header)) != sizeof(header))
-        return false;
-
-    if(rawImgHeaderIsExecutableNcch(header))
-    {
-        u32 ncchSize;
-        if(!rawImgGetNcchSize(header, fileSize, &ncchSize))
-            return false;
-
-        descriptor->path = path;
-        descriptor->fileSize = fileSize;
-        descriptor->ncchOffset = 0;
-        descriptor->ncchSize = ncchSize;
-        descriptor->titleIdLow = rawImgReadLe32(header + 0x118);
-        descriptor->titleIdHigh = rawImgReadLe32(header + 0x11C);
-        descriptor->partitionIndex = 0;
-        descriptor->isNcsd = false;
-        return true;
-    }
-
-    if(memcmp(header + 0x100, "NCSD", 4) != 0)
-        return false;
-
-    for(u32 partition = 0; partition < 8; partition++)
-    {
-        u32 offsetUnits = rawImgReadLe32(header + 0x120 + 8 * partition);
-        u32 sizeUnits = rawImgReadLe32(header + 0x124 + 8 * partition);
-
-        if(offsetUnits == 0 || sizeUnits == 0 || offsetUnits > (fileSize >> 9) ||
-           sizeUnits > (fileSize >> 9) - offsetUnits)
-            continue;
-
-        u32 ncchOffset = offsetUnits << 9;
-        u32 partitionSize = sizeUnits << 9;
-        if(fileReadAt(header, path, ncchOffset, sizeof(header)) != sizeof(header) ||
-           !rawImgHeaderIsExecutableNcch(header))
-            continue;
-
-        u32 ncchSize;
-        if(!rawImgGetNcchSize(header, partitionSize, &ncchSize))
-            continue;
-
-        descriptor->path = path;
-        descriptor->fileSize = fileSize;
-        descriptor->ncchOffset = ncchOffset;
-        descriptor->ncchSize = ncchSize;
-        descriptor->titleIdLow = rawImgReadLe32(header + 0x118);
-        descriptor->titleIdHigh = rawImgReadLe32(header + 0x11C);
-        descriptor->partitionIndex = partition;
-        descriptor->isNcsd = true;
-        return true;
-    }
-
-    return false;
-}
-
-static bool rawImgDetect(RawImageDescriptor *descriptor)
-{
-    memset(descriptor, 0, sizeof(*descriptor));
-    return rawImgTryPath(RAWIMG_PRIMARY_PATH, descriptor) ||
-           rawImgTryPath(RAWIMG_CXI_PATH, descriptor);
-}
-
-static void rawImgWriteDescriptorLog(const RawImageDescriptor *descriptor, bool found,
-                                     bool diagnosticInstalled)
-{
-    static const char logPath[] = "sdmc:/luma/logs/rawimg-backend.txt";
-    char log[512];
-    int logSize;
-
-    createDir("sdmc:/luma/logs");
-    if(found)
-    {
-        logSize = sprintf(
-            log,
-            "Luma3DS raw-image ProgramContent source v3\n"
-            "state=%s\n"
-            "target_title_id=%08lx%08lx\n"
-            "path=%s\n"
-            "container=%s\n"
-            "file_size=0x%08lx\n"
-            "ncch_offset=0x%08lx\n"
-            "ncch_size=0x%08lx\n"
-            "partition_index=%lu\n"
-            "diagnostic=%s\n"
-            "route=official-media1-installed-state-private-raw-factory\n",
-            diagnosticInstalled ? "installed-state-private-raw-factory-ready" :
-                                  "descriptor-ready-official-fallback",
-            descriptor->titleIdHigh,
-            descriptor->titleIdLow,
-            descriptor->path,
-            descriptor->isNcsd ? "NCSD" : "CXI",
-            descriptor->fileSize,
-            descriptor->ncchOffset,
-            descriptor->ncchSize,
-            descriptor->partitionIndex,
-            diagnosticInstalled ? "installed" : "not-installed"
-        );
-    }
-    else
-    {
-        logSize = sprintf(
-            log,
-            "Luma3DS raw-image ProgramContent source v3\n"
-            "state=no-valid-image-official-fallback\n"
-            "selection=fixed-path-dynamic-title-id\n"
-            "searched=" RAWIMG_PRIMARY_PATH "\n"
-            "searched=" RAWIMG_CXI_PATH "\n"
-        );
-    }
-
-    fileWrite(log, logPath, (u32)logSize);
-}
-
 static bool rawImgMakeThumbBlx(u16 *call, u32 callAddress, u32 destination)
 {
     // ARMv5 Thumb BLX immediate encoding, using the same layout as
@@ -234,6 +76,17 @@ static bool rawImgMakeThumbBl(u16 *call, u32 callAddress, u32 destination)
     return true;
 }
 
+static bool rawImgMakeArmB(u32 *branch, u32 branchAddress, u32 destination)
+{
+    s32 byteOffset = (s32)(destination - (branchAddress + 8));
+    if((byteOffset & 3) != 0 || byteOffset < -0x02000000 ||
+       byteOffset > 0x01FFFFFC)
+        return false;
+
+    *branch = 0xEA000000 | (((u32)byteOffset >> 2) & 0x00FFFFFF);
+    return true;
+}
+
 
 static bool rawImgRangeIsZero(const u8 *range, u32 size)
 {
@@ -243,97 +96,1061 @@ static bool rawImgRangeIsZero(const u8 *range, u32 size)
     return true;
 }
 
-static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size, u32 process9MemAddr,
-                                            const RawImageDescriptor *descriptor)
+typedef struct
 {
-    // Retail 11.17 Process9 only.  Keep the complete official media=1
-    // InstalledTitleState and 0x3c archive-backend chain.  If state creation
-    // fails with NotFound for the exact virtual title, accept the partial
-    // state and install a private, correctly laid-out RawFactory at state+4.
-    // It has a private Open/Release vtable and the official cache/lock fields;
-    // no Process9 global factory vtable is modified.  SaveData is separate.
-    static const u32 openAllocationCaptureCallAddress = 0x08078F52;
-    static const u32 installedStatePostInitAddress = 0x0805EC8A;
-    static const u32 contentSizeCompareAddress = 0x0806E7CA;
-    static const u32 installedContentCheckAddress = 0x0806E6D8;
-    static const u32 installedDigestMode1CallAddress = 0x0806E8FC;
-    static const u32 installedDigestMode0CallAddress = 0x0806EA60;
-    static const u32 command45HandlerAddress = 0x08089880;
-    static const u32 command45Capacity = 0x1A0;
-    static const u32 backendAddress = 0x080940D8;
+    u32 command45HandlerAddress;
+    u32 backendAddress;
+    u32 allocatorVeneerAddress;
+    u32 factoryNoopReleaseAddress;
+    u32 openAllocationCaptureCallAddress;
+    u32 installedStatePostInitAddress;
+    u32 installedStateContinuationAddress;
+    u32 contentSizeCompareAddress;
+    u32 installedContentCheckAddress;
+    u32 installedDigestHelperAddress;
+    u32 installedDigestMode1CallAddress;
+    u32 installedDigestMode0CallAddress;
+    u32 flags;
+} RawImgProcess9Profile;
+
+static bool rawImgResolveRangeOffset(u32 address, u32 process9MemAddr,
+                                     u32 process9Size, u32 rangeSize,
+                                     u32 *offset)
+{
+    if(address < process9MemAddr)
+        return false;
+
+    u32 candidate = address - process9MemAddr;
+    if(candidate > process9Size || rangeSize > process9Size - candidate)
+        return false;
+
+    *offset = candidate;
+    return true;
+}
+
+typedef struct
+{
+    u32 command45HandlerAddress;
+    u32 backendAddress;
+    u32 allocatorAddress;
+    u32 noopAddress;
+    u32 openCaptureAddress;
+    u32 installedStatePostInitAddress;
+    u32 installedStateContinuationAddress;
+    u32 installedContentCheckAddress;
+    u32 contentSizeCompareAddress;
+    u32 installedDigestHelperAddress;
+    u32 installedDigestVtableAddress;
+} RawImgLegacy2Profile;
+
+enum
+{
+    RAWIMG_LEGACY1_PRIMARY,
+    RAWIMG_LEGACY1_CONFIG_VALIDATE,
+    RAWIMG_LEGACY1_CONFIG_ALLOC,
+    RAWIMG_LEGACY1_CONFIG_INIT,
+    RAWIMG_LEGACY1_CONFIG_PUBLISH,
+    RAWIMG_LEGACY1_STATE,
+    RAWIMG_LEGACY1_READ,
+    RAWIMG_LEGACY1_BOUNDS,
+    RAWIMG_LEGACY1_DISPATCH,
+    RAWIMG_LEGACY1_CAPTURE,
+    RAWIMG_LEGACY1_BUILD_ARCHIVE,
+    RAWIMG_LEGACY1_BUILD_FILE,
+    RAWIMG_LEGACY1_BUILD_CLONE,
+    RAWIMG_LEGACY1_METHODS,
+    RAWIMG_LEGACY1_GET_SIZE,
+    RAWIMG_LEGACY1_SEGMENT_COUNT,
+};
+
+typedef struct
+{
+    u32 process9Size;
+    u32 segmentAddress[RAWIMG_LEGACY1_SEGMENT_COUNT];
+    u32 allocatorAddress;
+    u32 dispatcherAddress;
+    u32 dispatcherArgumentMove;
+    u32 openCaptureAddress;
+    u32 installedStateAddress;
+    u32 installedStateVtableAddress;
+    u32 installedStateVtableThird;
+} RawImgLegacy1Profile;
+
+static bool rawImgInstallNcchFileDiagnosticLegacy1x(u8 *pos, u32 size,
+                                                     u32 process9MemAddr)
+{
+    // Process9 1.x/3.0 has no FSPXI command 45 and no later RawFactory ABI.
+    // Use only Ghidra-audited zero ranges, add a private dispatcher command,
+    // and give matching raw titles a cloned state vtable plus RawArchive.
+    static const RawImgLegacy1Profile profiles[] = {
+        // 1.0.0-0
+        {
+            370408,
+            {0x08088D40, 0x08084F8C, 0x08084FEC, 0x08086550,
+             0x08086584, 0x0808A320, 0x08085138, 0x080862B8,
+             0x0808A3B4, 0x08085260, 0x08085394, 0x08085198,
+             0x08085518, 0x0808545C, 0x08085640},
+            0x080639E8, 0x0807E318, 0xE1A06001,
+            0x08043D2C, 0x08060268, 0x08087A00, 0x08068221,
+        },
+        // 1.1.0-1
+        {
+            370504,
+            {0x08088D3C, 0x08084F88, 0x08084FE8, 0x0808654C,
+             0x08086580, 0x0808A380, 0x08085134, 0x080862B4,
+             0x0808A414, 0x0808525C, 0x08085390, 0x08085194,
+             0x08085514, 0x08085458, 0x0808563C},
+            0x08063F98, 0x0807E31C, 0xE1A05001,
+            0x08043D2C, 0x08060ABC, 0x080879FC, 0x08068221,
+        },
+        // 3.x NATIVE_FIRM v5647 (initial SAFE_MODE_FIRM-equivalent Process9)
+        {
+            370344,
+            {0x08088CA0, 0x08084EEC, 0x08084F4C, 0x080864B0,
+             0x080864E4, 0x0808A2E0, 0x08085098, 0x08086218,
+             0x0808A3E4, 0x080851C0, 0x080852F4, 0x080850F8,
+             0x08085478, 0x080853BC, 0x080855A0},
+            0x08063F0C, 0x0807E308, 0xE1A05001,
+            0x08043D2C, 0x08060A30, 0x08087960, 0x080681D9,
+        },
+    };
+    static const u32 capacity[RAWIMG_LEGACY1_SEGMENT_COUNT] = {
+        0x80, 0x30, 0x30, 0x30, 0x20, 0x40, 0x30, 0x10,
+        0x20, 0x20, 0x30, 0x30, 0x30, 0x20, 0x10,
+    };
+    static const u8 *const payload[RAWIMG_LEGACY1_SEGMENT_COUNT] = {
+        rawImgLegacy1PrimaryPatch,
+        rawImgLegacy1ConfigValidatePatch,
+        rawImgLegacy1ConfigAllocPatch,
+        rawImgLegacy1ConfigInitPatch,
+        rawImgLegacy1ConfigPublishPatch,
+        rawImgLegacy1StatePatch,
+        rawImgLegacy1ReadPatch,
+        rawImgLegacy1BoundsPatch,
+        rawImgLegacy1DispatchPatch,
+        rawImgLegacy1CapturePatch,
+        rawImgLegacy1BuildArchivePatch,
+        rawImgLegacy1BuildFilePatch,
+        rawImgLegacy1BuildClonePatch,
+        rawImgLegacy1MethodsPatch,
+        rawImgLegacy1GetSizePatch,
+    };
+    const u32 payloadSize[RAWIMG_LEGACY1_SEGMENT_COUNT] = {
+        rawImgLegacy1PrimaryPatchSize,
+        rawImgLegacy1ConfigValidatePatchSize,
+        rawImgLegacy1ConfigAllocPatchSize,
+        rawImgLegacy1ConfigInitPatchSize,
+        rawImgLegacy1ConfigPublishPatchSize,
+        rawImgLegacy1StatePatchSize,
+        rawImgLegacy1ReadPatchSize,
+        rawImgLegacy1BoundsPatchSize,
+        rawImgLegacy1DispatchPatchSize,
+        rawImgLegacy1CapturePatchSize,
+        rawImgLegacy1BuildArchivePatchSize,
+        rawImgLegacy1BuildFilePatchSize,
+        rawImgLegacy1BuildClonePatchSize,
+        rawImgLegacy1MethodsPatchSize,
+        rawImgLegacy1GetSizePatchSize,
+    };
+    static const u8 expectedAllocator[] = {
+        0x30, 0x40, 0x2D, 0xE9, 0x00, 0x50, 0xA0, 0xE1,
+        0x44, 0x00, 0x9F, 0xE5, 0x0C, 0xD0, 0x4D, 0xE2,
+    };
+    static const u32 expectedDispatcherPrefix[] = {
+        0xE92D4FF0, 0xE1A04000, 0xE5900000,
+        0xE24DD07C, 0xE1A00820, 0xE3500043,
+    };
+    static const u32 expectedDispatcherJump = 0x379FF100;
+    static const u8 expectedOpenCapture[] = {
+        0x04, 0x99, 0x29, 0x60, 0xFA, 0xE7, 0x70, 0xB5,
+    };
+    static const u8 expectedStateHook[] = {
+        0x0B, 0x99, 0x41, 0x61, 0x38, 0x30, 0x01, 0xF0,
+    };
+    static const u32 expectedStateVtableTail[] = {
+        0x08044865, 0x08044701, 0x08045229,
+    };
+
+    for(u32 i = 0; i < RAWIMG_LEGACY1_SEGMENT_COUNT; i++)
+        if(payloadSize[i] != capacity[i])
+            return false;
+
+    const RawImgLegacy1Profile *profile = NULL;
+    u32 selectedOffset[RAWIMG_LEGACY1_SEGMENT_COUNT];
+    for(u32 candidate = 0;
+        candidate < sizeof(profiles) / sizeof(profiles[0]); candidate++)
+    {
+        const RawImgLegacy1Profile *item = &profiles[candidate];
+        const u32 expectedStateVtablePrefix[] = {
+            0x080455C1, 0x080455B1,
+            item->installedStateVtableThird, 0x080455A9,
+        };
+        u32 allocatorOffset, dispatcherOffset, openOffset, stateOffset;
+        u32 vtablePrefixOffset, vtableTailOffset;
+        u32 candidateOffset[RAWIMG_LEGACY1_SEGMENT_COUNT];
+        bool valid = process9MemAddr == 0x08030000 && size == item->process9Size;
+        for(u32 i = 0; valid && i < RAWIMG_LEGACY1_SEGMENT_COUNT; i++)
+            valid = rawImgResolveRangeOffset(item->segmentAddress[i],
+                                             process9MemAddr, size,
+                                             capacity[i], &candidateOffset[i]) &&
+                    rawImgRangeIsZero(pos + candidateOffset[i], capacity[i]);
+
+        valid = valid &&
+            rawImgResolveRangeOffset(item->allocatorAddress, process9MemAddr,
+                                     size, sizeof(expectedAllocator),
+                                     &allocatorOffset) &&
+            rawImgResolveRangeOffset(item->dispatcherAddress, process9MemAddr,
+                                     size, 0x20, &dispatcherOffset) &&
+            rawImgResolveRangeOffset(item->openCaptureAddress, process9MemAddr,
+                                     size, sizeof(expectedOpenCapture),
+                                     &openOffset) &&
+            rawImgResolveRangeOffset(item->installedStateAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedStateHook), &stateOffset) &&
+            rawImgResolveRangeOffset(item->installedStateVtableAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedStateVtablePrefix),
+                                     &vtablePrefixOffset) &&
+            rawImgResolveRangeOffset(item->installedStateVtableAddress + 0x68,
+                                     process9MemAddr, size,
+                                     sizeof(expectedStateVtableTail),
+                                     &vtableTailOffset);
+        if(!valid ||
+           memcmp(pos + allocatorOffset, expectedAllocator,
+                  sizeof(expectedAllocator)) != 0 ||
+           memcmp(pos + dispatcherOffset, expectedDispatcherPrefix,
+                  sizeof(expectedDispatcherPrefix)) != 0 ||
+           memcmp(pos + dispatcherOffset + 0x18,
+                  &item->dispatcherArgumentMove, sizeof(u32)) != 0 ||
+           memcmp(pos + dispatcherOffset + 0x1C,
+                  &expectedDispatcherJump, sizeof(u32)) != 0 ||
+           memcmp(pos + openOffset, expectedOpenCapture,
+                  sizeof(expectedOpenCapture)) != 0 ||
+           memcmp(pos + stateOffset, expectedStateHook,
+                  sizeof(expectedStateHook)) != 0 ||
+           memcmp(pos + vtablePrefixOffset, expectedStateVtablePrefix,
+                  sizeof(expectedStateVtablePrefix)) != 0 ||
+           memcmp(pos + vtableTailOffset, expectedStateVtableTail,
+                  sizeof(expectedStateVtableTail)) != 0)
+            continue;
+
+        if(profile != NULL)
+            return false;
+        profile = item;
+        memcpy(selectedOffset, candidateOffset, sizeof(selectedOffset));
+    }
+    if(profile == NULL)
+        return false;
+
+    const u32 primary = profile->segmentAddress[RAWIMG_LEGACY1_PRIMARY];
+    const u32 configValidate =
+        profile->segmentAddress[RAWIMG_LEGACY1_CONFIG_VALIDATE];
+    const u32 configAlloc = profile->segmentAddress[RAWIMG_LEGACY1_CONFIG_ALLOC];
+    const u32 configInit = profile->segmentAddress[RAWIMG_LEGACY1_CONFIG_INIT];
+    const u32 configPublish =
+        profile->segmentAddress[RAWIMG_LEGACY1_CONFIG_PUBLISH];
+    const u32 readAddress = profile->segmentAddress[RAWIMG_LEGACY1_READ];
+    const u32 boundsAddress = profile->segmentAddress[RAWIMG_LEGACY1_BOUNDS];
+    const u32 dispatchAddress = profile->segmentAddress[RAWIMG_LEGACY1_DISPATCH];
+    const u32 captureAddress = profile->segmentAddress[RAWIMG_LEGACY1_CAPTURE];
+    const u32 buildArchive =
+        profile->segmentAddress[RAWIMG_LEGACY1_BUILD_ARCHIVE];
+    const u32 buildFile = profile->segmentAddress[RAWIMG_LEGACY1_BUILD_FILE];
+    const u32 buildClone = profile->segmentAddress[RAWIMG_LEGACY1_BUILD_CLONE];
+    const u32 methodsAddress = profile->segmentAddress[RAWIMG_LEGACY1_METHODS];
+    const u32 getSizeAddress = profile->segmentAddress[RAWIMG_LEGACY1_GET_SIZE];
+    const u32 backendRoot = captureAddress +
+        (u32)(rawImgLegacy1BackendRoot - rawImgLegacy1CapturePatch);
+    const u32 commandReply = primary +
+        (u32)(rawImgLegacy1CommandReply - rawImgLegacy1PrimaryPatch) + 1;
+    const u32 noopPointer = methodsAddress +
+        (u32)(rawImgLegacy1Noop - rawImgLegacy1MethodsPatch) + 1;
+
+    rawImgLegacy1BackendRootPtr = backendRoot;
+    rawImgLegacy1ConfigurePtr = configValidate + 1;
+    rawImgLegacy1ConfigAllocPtr = configAlloc + 1;
+    rawImgLegacy1ConfigValidateReplyPtr = commandReply;
+    rawImgLegacy1ConfigAllocatorPtr = profile->allocatorAddress;
+    rawImgLegacy1ConfigInitPtr = configInit + 1;
+    rawImgLegacy1ConfigAllocReplyPtr = commandReply;
+    rawImgLegacy1ConfigBuildArchivePtr = buildArchive + 1;
+    rawImgLegacy1ConfigPublishPtr = configPublish + 1;
+    rawImgLegacy1ConfigPublishReplyPtr = commandReply;
+    rawImgLegacy1StateBackendRootPtr = backendRoot;
+    rawImgLegacy1BoundsHandlerPtr = boundsAddress + 1;
+    rawImgLegacy1CommandEntryPtr = primary;
+    rawImgLegacy1DispatcherContinuePtr = profile->dispatcherAddress + 4;
+    rawImgLegacy1BackendNoopPtr = noopPointer;
+    rawImgLegacy1BuildFilePtr = buildFile + 1;
+    rawImgLegacy1ReadPtr = readAddress +
+        (u32)(rawImgLegacy1RawFileRead - rawImgLegacy1ReadPatch) + 1;
+    rawImgLegacy1GetSizePtr = getSizeAddress +
+        (u32)(rawImgLegacy1RawFileGetSize - rawImgLegacy1GetSizePatch) + 1;
+    rawImgLegacy1BuildClonePtr = buildClone + 1;
+    rawImgLegacy1OfficialStateVtablePtr = profile->installedStateVtableAddress;
+    rawImgLegacy1CloneBackendRootPtr = backendRoot;
+
+    u32 dispatcherBranch;
+    u16 openCaptureCall[2];
+    u16 stateHookCall[2];
+    if(!rawImgMakeArmB(&dispatcherBranch, profile->dispatcherAddress,
+                       dispatchAddress) ||
+       !rawImgMakeThumbBl(openCaptureCall, profile->openCaptureAddress,
+                          captureAddress +
+                          (u32)(rawImgLegacy1OpenCaptureHook -
+                                rawImgLegacy1CapturePatch)) ||
+       !rawImgMakeThumbBl(stateHookCall, profile->installedStateAddress,
+                          profile->segmentAddress[RAWIMG_LEGACY1_STATE] +
+                          (u32)(rawImgLegacy1StateHook -
+                                rawImgLegacy1StatePatch)))
+        return false;
+
+    for(u32 i = 0; i < RAWIMG_LEGACY1_SEGMENT_COUNT; i++)
+        memcpy(pos + selectedOffset[i], payload[i], payloadSize[i]);
+
+    u32 hookOffset;
+    if(!rawImgResolveRangeOffset(profile->openCaptureAddress, process9MemAddr,
+                                 size, sizeof(openCaptureCall), &hookOffset))
+        return false;
+    memcpy(pos + hookOffset, openCaptureCall, sizeof(openCaptureCall));
+    if(!rawImgResolveRangeOffset(profile->installedStateAddress,
+                                 process9MemAddr, size,
+                                 sizeof(stateHookCall), &hookOffset))
+        return false;
+    memcpy(pos + hookOffset, stateHookCall, sizeof(stateHookCall));
+    if(!rawImgResolveRangeOffset(profile->dispatcherAddress, process9MemAddr,
+                                 size, sizeof(dispatcherBranch), &hookOffset))
+        return false;
+    memcpy(pos + hookOffset, &dispatcherBranch, sizeof(dispatcherBranch));
+    return true;
+}
+
+static bool rawImgInstallNcchFileDiagnosticLegacy2x(u8 *pos, u32 size,
+                                                     u32 process9MemAddr)
+{
+    // Retail Old 3DS 2.x Process9.  These releases predate the later
+    // twelve-byte/extended-Read IFile ABI and expose only the first 0x15c
+    // bytes of command 45 as exclusive code.  Everything after that point is
+    // a shared dispatcher literal pool, so use the dedicated compact payload.
+    static const RawImgLegacy2Profile profiles[] = {
+        // 2.0.0-2
+        {0x08089650, 0x08092958, 0x08068C00, 0x08055460,
+         0x080752C8, 0x08064F6E, 0x08064F88, 0x0804930A,
+         0x08049434, 0x080494CA, 0x08091540},
+        // 2.1.0-3/4
+        {0x0808973C, 0x08092A44, 0x08068BF8, 0x080554F8,
+         0x08075374, 0x08064EE6, 0x08064F00, 0x0804931E,
+         0x08049448, 0x080494DE, 0x0809162C},
+        // 2.2.0-4J game-card update family
+        {0x08089814, 0x08092B1C, 0x08068DAC, 0x080555A8,
+         0x0807541C, 0x08065012, 0x0806502C, 0x08049412,
+         0x0804953C, 0x080495D2, 0x08091704},
+    };
+    static const u32 primaryCapacity = 0x15C;
     static const u32 backendCapacity = 0x80;
-    static const u16 expectedOpenAllocationInstructions[2] = {0x2800, 0x9003};
-    static const u16 expectedInstalledStatePostInit[2] = {0x1E05, 0xDA13};
-    static const u16 expectedContentSizeCompare[2] = {0x4071, 0x4308};
-    static const u16 expectedInstalledContentCheck[2] = {0x4919, 0x428D};
-    static const u16 expectedInstalledDigestMode1Call[2] = {0xF7FF, 0xFFA6};
-    static const u16 expectedInstalledDigestMode0Call[2] = {0xF7FF, 0xFEF4};
-    static const u32 expectedCommand45Start[2] = {0xE59F08F0, 0xE5941000};
-    static const u32 expectedCommand46Start[2] = {0xE59F075C, 0xE5941000};
+    static const u32 command46Delta = 0x244;
+    static const u8 expectedAllocator[] = {
+        0x30, 0x40, 0x2D, 0xE9, 0x00, 0x50, 0xA0, 0xE1,
+        0x44, 0x00, 0x9F, 0xE5, 0x0C, 0xD0, 0x4D, 0xE2,
+    };
+    static const u8 expectedNoop[] = {0x70, 0x47, 0x00, 0x20};
+    static const u16 expectedOpenCapture[2] = {0x2800, 0x9008};
+    static const u16 expectedStatePostInit[2] = {0x1E07, 0xDA0A};
+    static const u8 expectedStateContinuation[] = {
+        0x20, 0x68, 0x0F, 0x9A, 0x3B, 0x99, 0x00, 0x92,
+        0x02, 0x00, 0x38, 0xAB, 0x0D, 0xA8, 0x01, 0x96,
+    };
+    static const u16 expectedInstalledContentCheck[2] = {0x000D, 0x4281};
+    static const u16 expectedContentSizeCompare[2] = {0x4050, 0x4308};
+    static const u8 expectedDigestHelper[] = {
+        0xF0, 0xB5, 0x00, 0x27, 0x8F, 0xB0, 0x0D, 0x97,
+        0x45, 0x6A, 0x41, 0x6B, 0x04, 0x00, 0x02, 0xA8,
+    };
+    static const u32 expectedCommandReturn[2] = {0xE28DDF61, 0xE8BD8FF0};
+    static const u32 expectedCommand45Start[2] = {0xE59F0234, 0xE5941000};
+    static const u8 expectedSharedLiteralPool[] = {
+        0x80, 0x00, 0x18, 0x00, 0x40, 0x01, 0x19, 0x00,
+        0x40, 0x01, 0x1A, 0x00, 0x80, 0x00, 0x1B, 0x00,
+    };
+    static const u32 expectedCommand46Start[2] = {0xE59F0474, 0xE5941000};
     static const u32 expectedBackendPrefix[2] = {0x02020202, 0x00000040};
     static const u32 expectedBackendSuffix[2] = {0x0000001C, 0x00000043};
 
-    if(process9MemAddr > openAllocationCaptureCallAddress ||
-       process9MemAddr > installedStatePostInitAddress ||
-       process9MemAddr > contentSizeCompareAddress ||
-       process9MemAddr > installedContentCheckAddress ||
-       process9MemAddr > installedDigestMode1CallAddress ||
-       process9MemAddr > installedDigestMode0CallAddress ||
-       process9MemAddr > command45HandlerAddress ||
-       process9MemAddr > backendAddress)
+    if(rawImgLegacy2DiagPatchSize != primaryCapacity ||
+       rawImgLegacy2BackendPatchSize != backendCapacity)
         return false;
 
-    u32 openCaptureOffset = openAllocationCaptureCallAddress - process9MemAddr;
-    u32 installedStatePostInitOffset = installedStatePostInitAddress - process9MemAddr;
-    u32 contentSizeCompareOffset = contentSizeCompareAddress - process9MemAddr;
-    u32 installedContentCheckOffset = installedContentCheckAddress - process9MemAddr;
-    u32 installedDigestMode1CallOffset = installedDigestMode1CallAddress - process9MemAddr;
-    u32 installedDigestMode0CallOffset = installedDigestMode0CallAddress - process9MemAddr;
-    u32 primaryOffset = command45HandlerAddress - process9MemAddr;
-    u32 backendOffset = backendAddress - process9MemAddr;
+    const RawImgLegacy2Profile *profile = NULL;
+    u32 primaryOffset = 0;
+    u32 backendOffset = 0;
+    u32 openCaptureOffset = 0;
+    u32 statePostInitOffset = 0;
+    u32 installedContentCheckOffset = 0;
+    u32 contentSizeCompareOffset = 0;
+    u32 digestVtableOffset = 0;
+    for(u32 i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)
+    {
+        u32 candidateAllocatorOffset;
+        u32 candidateNoopOffset;
+        u32 candidateOpenCaptureOffset;
+        u32 candidateStatePostInitOffset;
+        u32 candidateStateContinuationOffset;
+        u32 candidateInstalledContentCheckOffset;
+        u32 candidateContentSizeCompareOffset;
+        u32 candidateDigestHelperOffset;
+        u32 candidateDigestVtableOffset;
+        u32 candidateCommandReturnOffset;
+        u32 candidatePrimaryOffset;
+        u32 candidateSharedPoolOffset;
+        u32 candidateCommand46Offset;
+        u32 candidateBackendPrefixOffset;
+        u32 candidateBackendOffset;
+        u32 candidateBackendSuffixOffset;
+
+        if((profiles[i].allocatorAddress & 3) != 0 ||
+           (profiles[i].noopAddress & 1) != 0 ||
+           (profiles[i].installedStateContinuationAddress & 1) != 0 ||
+           (profiles[i].installedDigestHelperAddress & 1) != 0 ||
+           profiles[i].command45HandlerAddress < sizeof(expectedCommandReturn) ||
+           profiles[i].backendAddress < sizeof(expectedBackendPrefix) ||
+           !rawImgResolveRangeOffset(profiles[i].allocatorAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedAllocator),
+                                     &candidateAllocatorOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].noopAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedNoop),
+                                     &candidateNoopOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].openCaptureAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedOpenCapture),
+                                     &candidateOpenCaptureOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedStatePostInitAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedStatePostInit),
+                                     &candidateStatePostInitOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedStateContinuationAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedStateContinuation),
+                                     &candidateStateContinuationOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedContentCheckAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledContentCheck),
+                                     &candidateInstalledContentCheckOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].contentSizeCompareAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedContentSizeCompare),
+                                     &candidateContentSizeCompareOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedDigestHelperAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedDigestHelper),
+                                     &candidateDigestHelperOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedDigestVtableAddress,
+                                     process9MemAddr, size, sizeof(u32),
+                                     &candidateDigestVtableOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress -
+                                     sizeof(expectedCommandReturn),
+                                     process9MemAddr, size,
+                                     sizeof(expectedCommandReturn),
+                                     &candidateCommandReturnOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress,
+                                     process9MemAddr, size, primaryCapacity,
+                                     &candidatePrimaryOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress +
+                                     primaryCapacity,
+                                     process9MemAddr, size,
+                                     sizeof(expectedSharedLiteralPool),
+                                     &candidateSharedPoolOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress +
+                                     command46Delta,
+                                     process9MemAddr, size,
+                                     sizeof(expectedCommand46Start),
+                                     &candidateCommand46Offset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress -
+                                     sizeof(expectedBackendPrefix),
+                                     process9MemAddr, size,
+                                     sizeof(expectedBackendPrefix),
+                                     &candidateBackendPrefixOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress,
+                                     process9MemAddr, size, backendCapacity,
+                                     &candidateBackendOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress +
+                                     backendCapacity,
+                                     process9MemAddr, size,
+                                     sizeof(expectedBackendSuffix),
+                                     &candidateBackendSuffixOffset))
+            continue;
+
+        const u32 expectedDigestVtablePointer =
+            profiles[i].installedDigestHelperAddress | 1;
+        if(memcmp(pos + candidateAllocatorOffset, expectedAllocator,
+                  sizeof(expectedAllocator)) != 0 ||
+           memcmp(pos + candidateNoopOffset, expectedNoop,
+                  sizeof(expectedNoop)) != 0 ||
+           memcmp(pos + candidateOpenCaptureOffset, expectedOpenCapture,
+                  sizeof(expectedOpenCapture)) != 0 ||
+           memcmp(pos + candidateStatePostInitOffset, expectedStatePostInit,
+                  sizeof(expectedStatePostInit)) != 0 ||
+           memcmp(pos + candidateStateContinuationOffset,
+                  expectedStateContinuation,
+                  sizeof(expectedStateContinuation)) != 0 ||
+           memcmp(pos + candidateInstalledContentCheckOffset,
+                  expectedInstalledContentCheck,
+                  sizeof(expectedInstalledContentCheck)) != 0 ||
+           memcmp(pos + candidateContentSizeCompareOffset,
+                  expectedContentSizeCompare,
+                  sizeof(expectedContentSizeCompare)) != 0 ||
+           memcmp(pos + candidateDigestHelperOffset, expectedDigestHelper,
+                  sizeof(expectedDigestHelper)) != 0 ||
+           memcmp(pos + candidateDigestVtableOffset,
+                  &expectedDigestVtablePointer, sizeof(u32)) != 0 ||
+           memcmp(pos + candidateCommandReturnOffset, expectedCommandReturn,
+                  sizeof(expectedCommandReturn)) != 0 ||
+           memcmp(pos + candidatePrimaryOffset, expectedCommand45Start,
+                  sizeof(expectedCommand45Start)) != 0 ||
+           memcmp(pos + candidateSharedPoolOffset, expectedSharedLiteralPool,
+                  sizeof(expectedSharedLiteralPool)) != 0 ||
+           memcmp(pos + candidateCommand46Offset, expectedCommand46Start,
+                  sizeof(expectedCommand46Start)) != 0 ||
+           memcmp(pos + candidateBackendPrefixOffset, expectedBackendPrefix,
+                  sizeof(expectedBackendPrefix)) != 0 ||
+           !rawImgRangeIsZero(pos + candidateBackendOffset, backendCapacity) ||
+           memcmp(pos + candidateBackendSuffixOffset, expectedBackendSuffix,
+                  sizeof(expectedBackendSuffix)) != 0)
+            continue;
+
+        if(profile != NULL)
+            return false;
+
+        profile = &profiles[i];
+        primaryOffset = candidatePrimaryOffset;
+        backendOffset = candidateBackendOffset;
+        openCaptureOffset = candidateOpenCaptureOffset;
+        statePostInitOffset = candidateStatePostInitOffset;
+        installedContentCheckOffset = candidateInstalledContentCheckOffset;
+        contentSizeCompareOffset = candidateContentSizeCompareOffset;
+        digestVtableOffset = candidateDigestVtableOffset;
+    }
+    if(profile == NULL)
+        return false;
+
+    const u32 commandAddress = profile->command45HandlerAddress;
+    const u32 backendAddress = profile->backendAddress;
+    const u32 openCaptureHookAddress = commandAddress +
+        (u32)(rawImgLegacy2OpenCaptureHook - rawImgLegacy2DiagPatch);
+    const u32 stateHookAddress = commandAddress +
+        (u32)(rawImgLegacy2InstalledStatePostInitHook -
+              rawImgLegacy2DiagPatch);
+    const u32 contentSizeHookAddress = commandAddress +
+        (u32)(rawImgLegacy2ContentSizeCompareHook - rawImgLegacy2DiagPatch);
+    const u32 installedContentHookAddress = backendAddress +
+        (u32)(rawImgLegacy2InstalledContentCheckHook -
+              rawImgLegacy2BackendPatch);
+    const u32 digestHookAddress = commandAddress +
+        (u32)(rawImgLegacy2InstalledDigestHook - rawImgLegacy2DiagPatch);
+    u16 openCaptureHookCall[2];
+    u16 stateHookCall[2];
+    u16 contentSizeHookCall[2];
+    u16 installedContentHookCall[2];
+    if(!rawImgMakeThumbBl(openCaptureHookCall,
+                          profile->openCaptureAddress,
+                          openCaptureHookAddress) ||
+       !rawImgMakeThumbBl(stateHookCall,
+                          profile->installedStatePostInitAddress,
+                          stateHookAddress) ||
+       !rawImgMakeThumbBl(contentSizeHookCall,
+                          profile->contentSizeCompareAddress,
+                          contentSizeHookAddress) ||
+       !rawImgMakeThumbBl(installedContentHookCall,
+                          profile->installedContentCheckAddress,
+                          installedContentHookAddress))
+        return false;
+
+    const u32 noopPointer = profile->noopAddress | 1;
+    rawImgLegacy2BackendAddress = backendAddress;
+    rawImgLegacy2AllocatorPtr = profile->allocatorAddress;
+    rawImgLegacy2StateContinuationPtr =
+        profile->installedStateContinuationAddress | 1;
+    rawImgLegacy2DigestHelperPtr =
+        profile->installedDigestHelperAddress | 1;
+    rawImgLegacy2RawFactoryNoopPtr1 = noopPointer;
+    rawImgLegacy2RawFactoryNoopPtr2 = noopPointer;
+    rawImgLegacy2RawFactoryOpenPtr = commandAddress +
+        (u32)(rawImgLegacy2RawFactoryOpen - rawImgLegacy2DiagPatch) + 1;
+    rawImgLegacy2RawFactoryReleasePtr = noopPointer;
+    rawImgLegacy2BackendRawFileVtablePtr = backendAddress + 0x10;
+    rawImgLegacy2BackendRawFileDtorPtr = noopPointer;
+    rawImgLegacy2BackendRawFileReleasePtr = noopPointer;
+    rawImgLegacy2BackendRawFileNoopPtr = noopPointer;
+    rawImgLegacy2BackendRawFileReadPtr = backendAddress +
+        (u32)(rawImgLegacy2RawFileRead - rawImgLegacy2BackendPatch) + 1;
+    rawImgLegacy2BackendRawFileGetSizePtr = backendAddress +
+        (u32)(rawImgLegacy2RawFileGetSize - rawImgLegacy2BackendPatch) + 1;
+
+    memcpy(pos + backendOffset, rawImgLegacy2BackendPatch,
+           rawImgLegacy2BackendPatchSize);
+    memcpy(pos + primaryOffset, rawImgLegacy2DiagPatch,
+           rawImgLegacy2DiagPatchSize);
+    memcpy(pos + openCaptureOffset, openCaptureHookCall,
+           sizeof(openCaptureHookCall));
+    memcpy(pos + statePostInitOffset, stateHookCall, sizeof(stateHookCall));
+    memcpy(pos + contentSizeCompareOffset, contentSizeHookCall,
+           sizeof(contentSizeHookCall));
+    memcpy(pos + installedContentCheckOffset, installedContentHookCall,
+           sizeof(installedContentHookCall));
+    const u32 digestHookPointer = digestHookAddress | 1;
+    memcpy(pos + digestVtableOffset, &digestHookPointer,
+           sizeof(digestHookPointer));
+    return true;
+}
+
+static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size,
+                                              u32 process9MemAddr)
+{
+    if(rawImgInstallNcchFileDiagnosticLegacy1x(pos, size, process9MemAddr))
+        return true;
+
+    if(rawImgInstallNcchFileDiagnosticLegacy2x(pos, size, process9MemAddr))
+        return true;
+
+    // Retail 9.6+ OLD/NEW Process9 late-r4 layouts.  Keep the complete official
+    // media=1 InstalledTitleState and 0x3c archive-backend chain.  If state
+    // creation fails with NotFound for a catalogued raw title, find its
+    // dynamic entry and install that entry's private RawFactory at state+4.
+    // No ROM path, TitleID, or NCCH bound is embedded at FIRM patch time.
+    enum
+    {
+        RAWIMG_PROFILE_EARLY_R5 = 1U << 0,
+        RAWIMG_PROFILE_EARLY_DIGEST = 1U << 1,
+        RAWIMG_PROFILE_EARLY_COMMAND = 1U << 2,
+        RAWIMG_PROFILE_PRE6_DIGEST = 1U << 3,
+        RAWIMG_PROFILE_PRE9_COMMAND = 1U << 4,
+        RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST = 1U << 5,
+        RAWIMG_PROFILE_4X_DIGEST = 1U << 6,
+        RAWIMG_PROFILE_4X_COMMAND = 1U << 7,
+        RAWIMG_PROFILE_4X_CONTENT = 1U << 8,
+        RAWIMG_PROFILE_EARLY_9X = RAWIMG_PROFILE_EARLY_R5 |
+                                  RAWIMG_PROFILE_EARLY_DIGEST |
+                                  RAWIMG_PROFILE_EARLY_COMMAND,
+        RAWIMG_PROFILE_EARLY_PRE9 = RAWIMG_PROFILE_EARLY_R5 |
+                                    RAWIMG_PROFILE_EARLY_DIGEST |
+                                    RAWIMG_PROFILE_PRE9_COMMAND,
+        RAWIMG_PROFILE_PRE6 = RAWIMG_PROFILE_EARLY_R5 |
+                              RAWIMG_PROFILE_PRE6_DIGEST |
+                              RAWIMG_PROFILE_PRE9_COMMAND,
+        RAWIMG_PROFILE_4X = RAWIMG_PROFILE_EARLY_R5 |
+                            RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST |
+                            RAWIMG_PROFILE_4X_DIGEST |
+                            RAWIMG_PROFILE_4X_COMMAND |
+                            RAWIMG_PROFILE_4X_CONTENT,
+        RAWIMG_PROFILE_KNOWN_FLAGS = RAWIMG_PROFILE_EARLY_R5 |
+                                     RAWIMG_PROFILE_EARLY_DIGEST |
+                                     RAWIMG_PROFILE_EARLY_COMMAND |
+                                     RAWIMG_PROFILE_PRE6_DIGEST |
+                                     RAWIMG_PROFILE_PRE9_COMMAND |
+                                     RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST |
+                                     RAWIMG_PROFILE_4X_DIGEST |
+                                     RAWIMG_PROFILE_4X_COMMAND |
+                                     RAWIMG_PROFILE_4X_CONTENT,
+    };
+    static const RawImgProcess9Profile profiles[] = {
+        // Old 3DS 4.0-4.5.  Digest is one direct vtable method, not wrappers.
+        {0x0808CCC4, 0x08096DB0, 0x0802AD34, 0x080286F8,
+         0x08079B5A, 0x08061906, 0x08061932, 0x0806F43E,
+         0x0806F300, 0x0806F4CA, 0x08095694, 0,
+         RAWIMG_PROFILE_4X},
+        // Old 3DS 5.0.
+        {0x08089F78, 0x08093AF4, 0x0802B18C, 0x08028780,
+         0x0807929A, 0x0805FB22, 0x0805FB4E, 0x0806ED9E,
+         0x0806EC98, 0x0806EE1A, 0x0806EEB4, 0x0806EFB4,
+         RAWIMG_PROFILE_PRE6},
+        // Old 3DS 5.1.
+        {0x0808A008, 0x08093B88, 0x0802B18C, 0x08028780,
+         0x08079302, 0x0805FB1E, 0x0805FB4A, 0x0806ED9A,
+         0x0806EC94, 0x0806EE16, 0x0806EEB0, 0x0806EFB0,
+         RAWIMG_PROFILE_PRE6},
+        // Old 3DS 6.0-6.3.
+        {0x08089DD8, 0x08093888, 0x0802B1D0, 0x08028A10,
+         0x08079366, 0x0805F8C6, 0x0805F8F2, 0x0806EDC2,
+         0x0806ECBC, 0x0806EE40, 0x0806EEF8, 0x0806F070,
+         RAWIMG_PROFILE_EARLY_PRE9},
+        // Old 3DS 7.0-7.1.
+        {0x08089F58, 0x08093A08, 0x0802B0F0, 0x08028978,
+         0x080793AE, 0x0805F756, 0x0805F782, 0x0806EB22,
+         0x0806EA1C, 0x0806EBA0, 0x0806EC58, 0x0806EDD0,
+         RAWIMG_PROFILE_EARLY_PRE9},
+        // Old 3DS 7.2.
+        {0x08089F5C, 0x08093A0C, 0x0802B0F0, 0x08028978,
+         0x080793B2, 0x0805F75A, 0x0805F786, 0x0806EB26,
+         0x0806EA20, 0x0806EBA4, 0x0806EC5C, 0x0806EDD4,
+         RAWIMG_PROFILE_EARLY_PRE9},
+        // Old 3DS 8.0-8.1.
+        {0x0808A23C, 0x08093D04, 0x0802B0F0, 0x08028978,
+         0x08079632, 0x0805F162, 0x0805F18E, 0x0806ED22,
+         0x0806EC1C, 0x0806EDA0, 0x0806EE58, 0x0806EFD0,
+         RAWIMG_PROFILE_EARLY_PRE9},
+        // Old 3DS 9.0-9.2 (9.1 inherits 9.0 NATIVE_FIRM).
+        {0x0808A328, 0x08093B60, 0x0802B140, 0x08028978,
+         0x080796C6, 0x0805F8EE, 0x0805F91A, 0x0806EDAA,
+         0x0806ECA4, 0x0806EE28, 0x0806EEE0, 0x0806F058,
+         RAWIMG_PROFILE_EARLY_9X},
+        // Old 3DS 9.3-9.5 (9.4 inherits 9.3 NATIVE_FIRM).
+        {0x0808A400, 0x08093C58, 0x0802B140, 0x08028978,
+         0x0807971E, 0x0805F93E, 0x0805F96A, 0x0806EE02,
+         0x0806ECFC, 0x0806EE80, 0x0806EF38, 0x0806F0B0,
+         RAWIMG_PROFILE_EARLY_9X},
+        // Old 3DS 9.6-9.9.
+        {0x0808A478, 0x08093DB4, 0x0802B12C, 0x08028978,
+         0x080797CE, 0x0805F2AA, 0x0805F2D6, 0x0806EDEA,
+         0x0806ECF8, 0x0806EE6C, 0x0806EF1C, 0x0806F080, 0},
+        // Old 3DS 10.0-10.3.
+        {0x08089400, 0x08092D10, 0x0802B134, 0x080289A0,
+         0x08078B52, 0x0805E97A, 0x0805E9A6, 0x0806E3E2,
+         0x0806E2F0, 0x0806E464, 0x0806E514, 0x0806E678, 0},
+        // Old 3DS 10.4-10.7.
+        {0x0808941C, 0x08092D2C, 0x0802B134, 0x080289A0,
+         0x08078B6E, 0x0805E97E, 0x0805E9AA, 0x0806E3E6,
+         0x0806E2F4, 0x0806E468, 0x0806E518, 0x0806E67C, 0},
+        // Old 3DS 11.0-11.1.
+        {0x080894D8, 0x08093A28, 0x0802B134, 0x080289A0,
+         0x08078C02, 0x0805E992, 0x0805E9BE, 0x0806E47A,
+         0x0806E388, 0x0806E4FC, 0x0806E5AC, 0x0806E710, 0},
+        // Old 3DS 11.2.
+        {0x08089524, 0x08093A74, 0x0802B134, 0x080289A0,
+         0x08078C42, 0x0805E97A, 0x0805E9A6, 0x0806E4BA,
+         0x0806E3C8, 0x0806E53C, 0x0806E5EC, 0x0806E750, 0},
+        // Old 3DS 11.3.
+        {0x08089560, 0x08093B50, 0x0802B134, 0x080289A0,
+         0x08078C46, 0x0805EA56, 0x0805EA82, 0x0806E4BE,
+         0x0806E3CC, 0x0806E540, 0x0806E5F0, 0x0806E754, 0},
+        // Old 3DS 11.4-11.7.
+        {0x08089590, 0x08093B80, 0x0802B134, 0x080289A0,
+         0x08078C5A, 0x0805EA6A, 0x0805EA96, 0x0806E4D2,
+         0x0806E3E0, 0x0806E554, 0x0806E604, 0x0806E768, 0},
+        // New 3DS 10.0-10.3.
+        {0x08089470, 0x08092D80, 0x0802B134, 0x080289A0,
+         0x08078B52, 0x0805E97A, 0x0805E9A6, 0x0806E3E2,
+         0x0806E2F0, 0x0806E464, 0x0806E514, 0x0806E678, 0},
+        // New 3DS 10.4-10.7.
+        {0x0808948C, 0x08092D9C, 0x0802B134, 0x080289A0,
+         0x08078B6E, 0x0805E97E, 0x0805E9AA, 0x0806E3E6,
+         0x0806E2F4, 0x0806E468, 0x0806E518, 0x0806E67C, 0},
+        // New 3DS 11.0-11.1.
+        {0x08089544, 0x08093A94, 0x0802B134, 0x080289A0,
+         0x08078BFE, 0x0805E98E, 0x0805E9BA, 0x0806E476,
+         0x0806E384, 0x0806E4F8, 0x0806E5A8, 0x0806E70C, 0},
+        // New 3DS 11.2.
+        {0x08089594, 0x08093AE4, 0x0802B134, 0x080289A0,
+         0x08078C42, 0x0805E9D2, 0x0805E9FE, 0x0806E4BA,
+         0x0806E3C8, 0x0806E53C, 0x0806E5EC, 0x0806E750, 0},
+        // New 3DS 11.3.
+        {0x080895D0, 0x08093BC0, 0x0802B134, 0x080289A0,
+         0x08078C42, 0x0805EA52, 0x0805EA7E, 0x0806E4BA,
+         0x0806E3C8, 0x0806E53C, 0x0806E5EC, 0x0806E750, 0},
+        // New 3DS 11.4-11.7.
+        {0x08089608, 0x08093BF8, 0x0802B134, 0x080289A0,
+         0x08078C56, 0x0805EA66, 0x0805EA92, 0x0806E4CE,
+         0x0806E3DC, 0x0806E550, 0x0806E600, 0x0806E764, 0},
+        // New 3DS 9.0-9.2.
+        {0x0808B280, 0x08094D5C, 0x0802B140, 0x08028978,
+         0x08079F7A, 0x080607AE, 0x080607DA, 0x0806F6AE,
+         0x0806F5A8, 0x0806F72C, 0x0806F7E4, 0x0806F95C,
+         RAWIMG_PROFILE_EARLY_9X},
+        // New 3DS 9.3-9.5.
+        {0x0808A464, 0x08093CBC, 0x0802B140, 0x08028978,
+         0x0807971E, 0x0805F93E, 0x0805F96A, 0x0806EE02,
+         0x0806ECFC, 0x0806EE80, 0x0806EF38, 0x0806F0B0,
+         RAWIMG_PROFILE_EARLY_9X},
+        // Old 3DS 11.8-11.17.
+        {0x08089880, 0x080940D8, 0x0802B0CC, 0x08028938,
+         0x08078F52, 0x0805EC8A, 0x0805ECB6, 0x0806E7CA,
+         0x0806E6D8, 0x0806E84C, 0x0806E8FC, 0x0806EA60, 0},
+        // New 3DS 9.6-9.9.
+        {0x0808A4E8, 0x08093E24, 0x0802B12C, 0x08028978,
+         0x080797CE, 0x0805F2AA, 0x0805F2D6, 0x0806EDEA,
+         0x0806ECF8, 0x0806EE6C, 0x0806EF1C, 0x0806F080, 0},
+        // New 3DS 11.8-11.17.
+        {0x080898FC, 0x08094154, 0x0802B0CC, 0x08028938,
+         0x08078F52, 0x0805EC8A, 0x0805ECB6, 0x0806E7CA,
+         0x0806E6D8, 0x0806E84C, 0x0806E8FC, 0x0806EA60, 0},
+    };
+    static const u32 command45Capacity = 0x1A0;
+    static const u32 backendCapacity = 0x80;
+    static const u8 expectedAllocatorVeneer[] = {
+        0x00, 0x00, 0xA0, 0xE1, 0x01, 0xC0, 0x8F, 0xE2,
+        0x1C, 0xFF, 0x2F, 0xE1,
+    };
+    static const u8 expectedFactoryNoopRelease[] = {0x70, 0x47, 0xFF, 0xFF};
+    static const u16 expectedOpenAllocationInstructions[2] = {0x2800, 0x9003};
+    static const u16 expectedInstalledStatePostInit[2] = {0x1E05, 0xDA13};
+    // The following relative BL moves between layout families.  Validate the
+    // complete invariant prefix through `add r3, sp, #0x14`, but not the BL.
+    static const u8 expectedInstalledStateContinuation[] = {
+        0x22, 0x68, 0x08, 0x9C, 0x0A, 0x99, 0x6D, 0x46,
+        0xD0, 0xC5, 0x16, 0xA8, 0x05, 0xAB,
+    };
+    static const u16 expectedContentSizeCompareLate[2] = {0x4071, 0x4308};
+    static const u16 expectedContentSizeCompareEarly[2] = {0x404A, 0x4310};
+    static const u16 expectedInstalledContentCheck[2] = {0x4919, 0x428D};
+    static const u16 expectedInstalledContentCheck4X[2] = {0x491C, 0x428D};
+    static const u8 expectedInstalledDigestHelperLate[] = {
+        0xF0, 0xB5, 0x04, 0x00, 0x00, 0x68, 0x0D, 0x00,
+        0x02, 0x6F, 0x93, 0xB0, 0x20, 0x00, 0x04, 0xA9,
+    };
+    static const u8 expectedInstalledDigestHelperEarly[] = {
+        0xF3, 0xB5, 0x06, 0x00, 0x00, 0x68, 0x97, 0xB0,
+        0x02, 0x6F, 0x30, 0x00, 0x04, 0xA9, 0x90, 0x47,
+    };
+    static const u8 expectedInstalledDigestHelperPre6[] = {
+        0xF3, 0xB5, 0x00, 0x25, 0x95, 0xB0, 0x03, 0x95,
+        0x44, 0x6A, 0x41, 0x6B, 0x06, 0x00, 0x0F, 0xA8,
+    };
+    static const u8 expectedInstalledDigestHelper4X[] = {
+        0xF0, 0xB5, 0x00, 0x25, 0x95, 0xB0, 0x03, 0x95,
+        0x44, 0x6A, 0x41, 0x6B, 0x06, 0x00, 0x0F, 0xA8,
+    };
+    static const u16 expectedInstalledDigestMode1CallLate[2] = {0xF7FF, 0xFFA6};
+    static const u16 expectedInstalledDigestMode0CallLate[2] = {0xF7FF, 0xFEF4};
+    static const u16 expectedInstalledDigestMode1CallEarly[2] = {0xF7FF, 0xFFA2};
+    static const u16 expectedInstalledDigestMode0CallEarly[2] = {0xF7FF, 0xFEE6};
+    static const u16 expectedInstalledDigestMode1CallPre6[2] = {0xF7FF, 0xFFB1};
+    static const u16 expectedInstalledDigestMode0CallPre6[2] = {0xF7FF, 0xFF31};
+    static const u32 expectedCommand45StartLate[2] = {0xE59F08F0, 0xE5941000};
+    static const u32 expectedCommand45StartEarly[2] = {0xE59F1830, 0xE5942000};
+    static const u32 expectedCommand46StartLate[2] = {0xE59F075C, 0xE5941000};
+    static const u32 expectedCommand45TailEarly[2] = {0xE28DDF5F, 0xE8BD8FF0};
+    static const u32 expectedCommand46StartEarly[2] = {0xE59F0694, 0xE5941000};
+    static const u32 expectedCommand45StartPre9[2] = {0xE59F0838, 0xE5941000};
+    static const u32 expectedCommand46StartPre9[2] = {0xE59F06A4, 0xE5941000};
+    static const u32 expectedCommand45Start4X[2] = {0xE59F0830, 0xE5941000};
+    static const u32 expectedCommand46Start4X[2] = {0xE59F069C, 0xE5941000};
+    static const u32 expectedBackendPrefix[2] = {0x02020202, 0x00000040};
+    static const u32 expectedBackendSuffix[2] = {0x0000001C, 0x00000043};
+
     if(rawImgDiagPatchSize > command45Capacity ||
-       rawImgBackendPatchSize != backendCapacity ||
-       openCaptureOffset > size ||
-       sizeof(expectedOpenAllocationInstructions) > size - openCaptureOffset ||
-       installedStatePostInitOffset > size ||
-       sizeof(expectedInstalledStatePostInit) > size - installedStatePostInitOffset ||
-       contentSizeCompareOffset > size ||
-       sizeof(expectedContentSizeCompare) > size - contentSizeCompareOffset ||
-       installedContentCheckOffset > size ||
-       sizeof(expectedInstalledContentCheck) > size - installedContentCheckOffset ||
-       installedDigestMode1CallOffset > size ||
-       sizeof(expectedInstalledDigestMode1Call) > size - installedDigestMode1CallOffset ||
-       installedDigestMode0CallOffset > size ||
-       sizeof(expectedInstalledDigestMode0Call) > size - installedDigestMode0CallOffset ||
-       primaryOffset > size || command45Capacity > size - primaryOffset ||
-       sizeof(expectedCommand46Start) > size - primaryOffset - command45Capacity ||
-       backendOffset < sizeof(expectedBackendPrefix) || backendOffset > size ||
-       backendCapacity > size - backendOffset ||
-       sizeof(expectedBackendSuffix) > size - backendOffset - backendCapacity)
+       rawImgBackendPatchSize != backendCapacity)
         return false;
 
-    if(memcmp(pos + openCaptureOffset, expectedOpenAllocationInstructions,
-              sizeof(expectedOpenAllocationInstructions)) != 0 ||
-       memcmp(pos + installedStatePostInitOffset, expectedInstalledStatePostInit,
-              sizeof(expectedInstalledStatePostInit)) != 0 ||
-       memcmp(pos + contentSizeCompareOffset, expectedContentSizeCompare,
-              sizeof(expectedContentSizeCompare)) != 0 ||
-       memcmp(pos + installedContentCheckOffset, expectedInstalledContentCheck,
-              sizeof(expectedInstalledContentCheck)) != 0 ||
-       memcmp(pos + installedDigestMode1CallOffset, expectedInstalledDigestMode1Call,
-              sizeof(expectedInstalledDigestMode1Call)) != 0 ||
-       memcmp(pos + installedDigestMode0CallOffset, expectedInstalledDigestMode0Call,
-              sizeof(expectedInstalledDigestMode0Call)) != 0 ||
-       memcmp(pos + primaryOffset, expectedCommand45Start,
-              sizeof(expectedCommand45Start)) != 0 ||
-       memcmp(pos + primaryOffset + command45Capacity, expectedCommand46Start,
-              sizeof(expectedCommand46Start)) != 0 ||
-       memcmp(pos + backendOffset - sizeof(expectedBackendPrefix),
-              expectedBackendPrefix, sizeof(expectedBackendPrefix)) != 0 ||
-       !rawImgRangeIsZero(pos + backendOffset, backendCapacity) ||
-       memcmp(pos + backendOffset + backendCapacity, expectedBackendSuffix,
-              sizeof(expectedBackendSuffix)) != 0)
+    const RawImgProcess9Profile *profile = NULL;
+    u32 primaryOffset = 0;
+    u32 backendOffset = 0;
+    u32 openCaptureOffset = 0;
+    u32 installedStatePostInitOffset = 0;
+    u32 contentSizeCompareOffset = 0;
+    u32 installedContentCheckOffset = 0;
+    u32 installedDigestMode1CallOffset = 0;
+    u32 installedDigestMode0CallOffset = 0;
+    for(u32 i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)
+    {
+        u32 candidateAllocatorVeneerOffset;
+        u32 candidateFactoryNoopReleaseOffset;
+        u32 candidateOpenCaptureOffset;
+        u32 candidateInstalledStatePostInitOffset;
+        u32 candidateInstalledStateContinuationOffset;
+        u32 candidateContentSizeCompareOffset;
+        u32 candidateInstalledContentCheckOffset;
+        u32 candidateInstalledDigestHelperOffset;
+        u32 candidateInstalledDigestMode1CallOffset;
+        u32 candidateInstalledDigestMode0CallOffset = 0;
+        u32 candidatePrimaryOffset;
+        u32 candidateCommandTailOffset = 0;
+        u32 candidateCommand46Offset;
+        u32 candidateBackendPrefixOffset;
+        u32 candidateBackendOffset;
+        u32 candidateBackendSuffixOffset;
+        const bool earlyR5 =
+            (profiles[i].flags & RAWIMG_PROFILE_EARLY_R5) != 0;
+        const bool earlyDigest =
+            (profiles[i].flags & RAWIMG_PROFILE_EARLY_DIGEST) != 0;
+        const bool pre6Digest =
+            (profiles[i].flags & RAWIMG_PROFILE_PRE6_DIGEST) != 0;
+        const bool earlyCommand =
+            (profiles[i].flags & RAWIMG_PROFILE_EARLY_COMMAND) != 0;
+        const bool pre9Command =
+            (profiles[i].flags & RAWIMG_PROFILE_PRE9_COMMAND) != 0;
+        const bool singleVtableDigest =
+            (profiles[i].flags & RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST) != 0;
+        const bool digest4X =
+            (profiles[i].flags & RAWIMG_PROFILE_4X_DIGEST) != 0;
+        const bool command4X =
+            (profiles[i].flags & RAWIMG_PROFILE_4X_COMMAND) != 0;
+        const bool content4X =
+            (profiles[i].flags & RAWIMG_PROFILE_4X_CONTENT) != 0;
+        const u16 *expectedContentSizeCompare = earlyR5 ?
+            expectedContentSizeCompareEarly : expectedContentSizeCompareLate;
+        const u16 *expectedInstalledContentCheckForProfile = content4X ?
+            expectedInstalledContentCheck4X : expectedInstalledContentCheck;
+        const u8 *expectedInstalledDigestHelper = digest4X ?
+            expectedInstalledDigestHelper4X :
+            (pre6Digest ? expectedInstalledDigestHelperPre6 :
+            (earlyDigest ? expectedInstalledDigestHelperEarly :
+                           expectedInstalledDigestHelperLate));
+        const u16 *expectedInstalledDigestMode1Call = pre6Digest ?
+            expectedInstalledDigestMode1CallPre6 :
+            (earlyDigest ? expectedInstalledDigestMode1CallEarly :
+                           expectedInstalledDigestMode1CallLate);
+        const u16 *expectedInstalledDigestMode0Call = pre6Digest ?
+            expectedInstalledDigestMode0CallPre6 :
+            (earlyDigest ? expectedInstalledDigestMode0CallEarly :
+                           expectedInstalledDigestMode0CallLate);
+        const u32 *expectedCommand45Start = command4X ?
+            expectedCommand45Start4X :
+            (earlyCommand ? expectedCommand45StartEarly :
+            (pre9Command ? expectedCommand45StartPre9 :
+                           expectedCommand45StartLate));
+        const u32 *expectedCommand46Start = command4X ?
+            expectedCommand46Start4X :
+            (earlyCommand ? expectedCommand46StartEarly :
+            (pre9Command ? expectedCommand46StartPre9 :
+                           expectedCommand46StartLate));
+        const u32 command46Delta = earlyCommand ? 0x1A8 : command45Capacity;
+
+        if((profiles[i].flags & ~RAWIMG_PROFILE_KNOWN_FLAGS) != 0 ||
+           (earlyDigest && pre6Digest) ||
+           (digest4X && (earlyDigest || pre6Digest)) ||
+           (earlyCommand && pre9Command) ||
+           (command4X && (earlyCommand || pre9Command)) ||
+           (singleVtableDigest != digest4X) ||
+           (profiles[i].allocatorVeneerAddress & 3) != 0 ||
+           (profiles[i].factoryNoopReleaseAddress & 1) != 0 ||
+           (profiles[i].installedStateContinuationAddress & 1) != 0 ||
+           (profiles[i].installedDigestHelperAddress & 1) != 0 ||
+           profiles[i].backendAddress < sizeof(expectedBackendPrefix) ||
+           !rawImgResolveRangeOffset(profiles[i].allocatorVeneerAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedAllocatorVeneer),
+                                     &candidateAllocatorVeneerOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].factoryNoopReleaseAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedFactoryNoopRelease),
+                                     &candidateFactoryNoopReleaseOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].openAllocationCaptureCallAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedOpenAllocationInstructions),
+                                     &candidateOpenCaptureOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedStatePostInitAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledStatePostInit),
+                                     &candidateInstalledStatePostInitOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedStateContinuationAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledStateContinuation),
+                                     &candidateInstalledStateContinuationOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].contentSizeCompareAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedContentSizeCompareLate),
+                                     &candidateContentSizeCompareOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedContentCheckAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledContentCheck),
+                                     &candidateInstalledContentCheckOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedDigestHelperAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledDigestHelperLate),
+                                     &candidateInstalledDigestHelperOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].installedDigestMode1CallAddress,
+                                     process9MemAddr, size,
+                                     singleVtableDigest ? sizeof(u32) :
+                                         sizeof(expectedInstalledDigestMode1CallLate),
+                                     &candidateInstalledDigestMode1CallOffset) ||
+           (!singleVtableDigest &&
+            !rawImgResolveRangeOffset(profiles[i].installedDigestMode0CallAddress,
+                                     process9MemAddr, size,
+                                     sizeof(expectedInstalledDigestMode0CallLate),
+                                     &candidateInstalledDigestMode0CallOffset)) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress,
+                                     process9MemAddr, size, command45Capacity,
+                                     &candidatePrimaryOffset) ||
+           (earlyCommand &&
+            !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress +
+                                     command45Capacity,
+                                     process9MemAddr, size,
+                                     sizeof(expectedCommand45TailEarly),
+                                     &candidateCommandTailOffset)) ||
+           !rawImgResolveRangeOffset(profiles[i].command45HandlerAddress + command46Delta,
+                                     process9MemAddr, size,
+                                     sizeof(expectedCommand46StartLate),
+                                     &candidateCommand46Offset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress - sizeof(expectedBackendPrefix),
+                                     process9MemAddr, size, sizeof(expectedBackendPrefix),
+                                     &candidateBackendPrefixOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress, process9MemAddr,
+                                     size, backendCapacity, &candidateBackendOffset) ||
+           !rawImgResolveRangeOffset(profiles[i].backendAddress + backendCapacity,
+                                     process9MemAddr, size, sizeof(expectedBackendSuffix),
+                                     &candidateBackendSuffixOffset))
+            continue;
+
+        if(memcmp(pos + candidateAllocatorVeneerOffset, expectedAllocatorVeneer,
+                  sizeof(expectedAllocatorVeneer)) != 0 ||
+           memcmp(pos + candidateFactoryNoopReleaseOffset,
+                  expectedFactoryNoopRelease,
+                  sizeof(expectedFactoryNoopRelease)) != 0 ||
+           memcmp(pos + candidateOpenCaptureOffset,
+                  expectedOpenAllocationInstructions,
+                  sizeof(expectedOpenAllocationInstructions)) != 0 ||
+           memcmp(pos + candidateInstalledStatePostInitOffset,
+                  expectedInstalledStatePostInit,
+                  sizeof(expectedInstalledStatePostInit)) != 0 ||
+           memcmp(pos + candidateInstalledStateContinuationOffset,
+                  expectedInstalledStateContinuation,
+                  sizeof(expectedInstalledStateContinuation)) != 0 ||
+           memcmp(pos + candidateContentSizeCompareOffset,
+                  expectedContentSizeCompare,
+                  sizeof(expectedContentSizeCompareLate)) != 0 ||
+           memcmp(pos + candidateInstalledContentCheckOffset,
+                  expectedInstalledContentCheckForProfile,
+                  sizeof(expectedInstalledContentCheck)) != 0 ||
+           memcmp(pos + candidateInstalledDigestHelperOffset,
+                  expectedInstalledDigestHelper,
+                  sizeof(expectedInstalledDigestHelperLate)) != 0 ||
+           (singleVtableDigest ?
+            memcmp(pos + candidateInstalledDigestMode1CallOffset,
+                   &(u32){profiles[i].installedDigestHelperAddress | 1},
+                   sizeof(u32)) != 0 :
+            (memcmp(pos + candidateInstalledDigestMode1CallOffset,
+                    expectedInstalledDigestMode1Call,
+                    sizeof(expectedInstalledDigestMode1CallLate)) != 0 ||
+             memcmp(pos + candidateInstalledDigestMode0CallOffset,
+                    expectedInstalledDigestMode0Call,
+                    sizeof(expectedInstalledDigestMode0CallLate)) != 0)) ||
+           memcmp(pos + candidatePrimaryOffset, expectedCommand45Start,
+                  sizeof(expectedCommand45StartLate)) != 0 ||
+           (earlyCommand &&
+            memcmp(pos + candidateCommandTailOffset,
+                   expectedCommand45TailEarly,
+                   sizeof(expectedCommand45TailEarly)) != 0) ||
+           memcmp(pos + candidateCommand46Offset, expectedCommand46Start,
+                  sizeof(expectedCommand46StartLate)) != 0 ||
+           memcmp(pos + candidateBackendPrefixOffset, expectedBackendPrefix,
+                  sizeof(expectedBackendPrefix)) != 0 ||
+           !rawImgRangeIsZero(pos + candidateBackendOffset, backendCapacity) ||
+           memcmp(pos + candidateBackendSuffixOffset, expectedBackendSuffix,
+                  sizeof(expectedBackendSuffix)) != 0)
+            continue;
+
+        // More than one exact match means the descriptor table is ambiguous.
+        // Refuse to patch rather than selecting whichever entry appears first.
+        if(profile != NULL)
+            return false;
+
+        profile = &profiles[i];
+        primaryOffset = candidatePrimaryOffset;
+        backendOffset = candidateBackendOffset;
+        openCaptureOffset = candidateOpenCaptureOffset;
+        installedStatePostInitOffset = candidateInstalledStatePostInitOffset;
+        contentSizeCompareOffset = candidateContentSizeCompareOffset;
+        installedContentCheckOffset = candidateInstalledContentCheckOffset;
+        installedDigestMode1CallOffset = candidateInstalledDigestMode1CallOffset;
+        installedDigestMode0CallOffset = candidateInstalledDigestMode0CallOffset;
+    }
+    if(profile == NULL)
         return false;
+
+    const u32 command45HandlerAddress = profile->command45HandlerAddress;
+    const u32 backendAddress = profile->backendAddress;
+    const bool singleVtableDigest =
+        (profile->flags & RAWIMG_PROFILE_SINGLE_VTABLE_DIGEST) != 0;
 
     u32 openHookAddress = command45HandlerAddress +
                           (u32)(rawImgOpenCaptureHook - rawImgDiagPatch);
@@ -351,35 +1168,56 @@ static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size, u32 process9MemAd
     u16 installedContentHookCall[2];
     u16 installedDigestMode1HookCall[2];
     u16 installedDigestMode0HookCall[2];
-    if(!rawImgMakeThumbBlx(openHookCall, openAllocationCaptureCallAddress,
+    if(!rawImgMakeThumbBlx(openHookCall,
+                           profile->openAllocationCaptureCallAddress,
                            openHookAddress) ||
-       !rawImgMakeThumbBl(installedStateHookCall, installedStatePostInitAddress,
+       !rawImgMakeThumbBl(installedStateHookCall,
+                          profile->installedStatePostInitAddress,
                           installedStateHookAddress) ||
-       !rawImgMakeThumbBl(contentSizeCompareHookCall, contentSizeCompareAddress,
+       !rawImgMakeThumbBl(contentSizeCompareHookCall,
+                          profile->contentSizeCompareAddress,
                           contentSizeCompareHookAddress) ||
-       !rawImgMakeThumbBl(installedContentHookCall, installedContentCheckAddress,
+       !rawImgMakeThumbBl(installedContentHookCall,
+                          profile->installedContentCheckAddress,
                           installedContentHookAddress) ||
-       !rawImgMakeThumbBl(installedDigestMode1HookCall, installedDigestMode1CallAddress,
-                          installedDigestHookAddress) ||
-       !rawImgMakeThumbBl(installedDigestMode0HookCall, installedDigestMode0CallAddress,
-                          installedDigestHookAddress))
+       (!singleVtableDigest &&
+        (!rawImgMakeThumbBl(installedDigestMode1HookCall,
+                            profile->installedDigestMode1CallAddress,
+                            installedDigestHookAddress) ||
+         !rawImgMakeThumbBl(installedDigestMode0HookCall,
+                            profile->installedDigestMode0CallAddress,
+                            installedDigestHookAddress))))
         return false;
 
+    const u32 factoryNoopReleasePointer =
+        profile->factoryNoopReleaseAddress | 1;
+    rawImgRawFactoryNoopPtr1 = factoryNoopReleasePointer;
+    rawImgRawFactoryNoopPtr2 = factoryNoopReleasePointer;
+    rawImgBackendRawFileNoopPtr = factoryNoopReleasePointer;
+    rawImgAllocatorVeneerPtr = profile->allocatorVeneerAddress;
+    rawImgStateContinuationPtr =
+        profile->installedStateContinuationAddress | 1;
+    rawImgDigestHelperPtr = profile->installedDigestHelperAddress | 1;
+    if((profile->flags & RAWIMG_PROFILE_EARLY_R5) != 0)
+    {
+        rawImgContentSizeCompareOp1 = 0x404A;  // eors r2, r1
+        rawImgContentSizeCompareOp2 = 0x4310;  // orrs r0, r2
+        rawImgContentSizeOwnerLoad = 0x6A6A;   // ldr r2, [r5, #0x24]
+    }
+    else
+    {
+        rawImgContentSizeCompareOp1 = 0x4071;  // eors r1, r6
+        rawImgContentSizeCompareOp2 = 0x4308;  // orrs r0, r1
+        rawImgContentSizeOwnerLoad = 0x6A62;   // ldr r2, [r4, #0x24]
+    }
     rawImgBackendAddress = backendAddress;
-    rawImgRawFactoryVtablePtr = command45HandlerAddress +
-        (u32)(rawImgRawFactoryVtable - rawImgDiagPatch);
     rawImgRawFactoryOpenPtr = command45HandlerAddress +
         (u32)(rawImgRawFactoryOpen - rawImgDiagPatch) + 1;
     rawImgRawFactoryReleasePtr = command45HandlerAddress +
         (u32)(rawImgRawFactoryRelease - rawImgDiagPatch) + 1;
-    rawImgBackendTitleIdLow = descriptor->titleIdLow;
-    rawImgBackendTitleIdHigh = descriptor->titleIdHigh;
     rawImgBackendRawFileVtablePtr = backendAddress + 4;
-    rawImgBackendRawFileObjectVtablePtr = backendAddress + 4;
     rawImgBackendInnerReadPtr = backendAddress +
         (u32)(rawImgBackendInnerRead - rawImgBackendPatch) + 1;
-    rawImgBackendNcchOffset = descriptor->ncchOffset;
-    rawImgBackendNcchSize = descriptor->ncchSize;
     rawImgBackendExtendedReadPtr = backendAddress +
         (u32)(rawImgBackendRead - rawImgBackendPatch) + 1;
     rawImgBackendSpecialReadPtr = command45HandlerAddress +
@@ -397,10 +1235,21 @@ static bool rawImgInstallNcchFileDiagnostic(u8 *pos, u32 size, u32 process9MemAd
            sizeof(contentSizeCompareHookCall));
     memcpy(pos + installedContentCheckOffset, installedContentHookCall,
            sizeof(installedContentHookCall));
-    memcpy(pos + installedDigestMode1CallOffset, installedDigestMode1HookCall,
-           sizeof(installedDigestMode1HookCall));
-    memcpy(pos + installedDigestMode0CallOffset, installedDigestMode0HookCall,
-           sizeof(installedDigestMode0HookCall));
+    if(singleVtableDigest)
+    {
+        const u32 installedDigestHookPointer = installedDigestHookAddress | 1;
+        memcpy(pos + installedDigestMode1CallOffset,
+               &installedDigestHookPointer, sizeof(installedDigestHookPointer));
+    }
+    else
+    {
+        memcpy(pos + installedDigestMode1CallOffset,
+               installedDigestMode1HookCall,
+               sizeof(installedDigestMode1HookCall));
+        memcpy(pos + installedDigestMode0CallOffset,
+               installedDigestMode0HookCall,
+               sizeof(installedDigestMode0HookCall));
+    }
     return true;
 }
 
@@ -713,28 +1562,26 @@ u32 patchOldSignatureChecks(u8 *pos, u32 size)
     return 0;
 }
 
+void patchRawImageBackend(u8 *pos, u32 size, u32 process9MemAddr)
+{
+    // Install the generic catalog-aware backend independently of SD contents.
+    // Rosalina discovers and registers ROMs after Process9 is running; an empty
+    // catalog leaves every official title path untouched.
+    if(!rawImgInstallNcchFileDiagnostic(pos, size, process9MemAddr))
+    {
+        static const char diagnosticError[] =
+            "state=generic-raw-catalog-patch-unsupported\n";
+        fileWrite(diagnosticError, "sdmc:/luma/logs/rawimg-backend-diag.txt",
+                  sizeof(diagnosticError) - 1);
+    }
+}
+
 u32 patchFirmlaunches(u8 *pos, u32 size, u32 process9MemAddr)
 {
     //Look for firmlaunch code
     static const u8 pattern[] = {0xE2, 0x20, 0x20, 0x90};
 
-    // Detect and validate the raw container while the boot-time FatFS mount is
-    // available.  A supported Process9 receives the fixed raw NCCH backend;
-    // unsupported builds and missing images retain the untouched official path.
-    RawImageDescriptor rawImageDescriptor;
-    bool rawImageFound = rawImgDetect(&rawImageDescriptor);
-    bool rawImageDiagnosticInstalled = rawImageFound &&
-        rawImgInstallNcchFileDiagnostic(pos, size, process9MemAddr,
-                                        &rawImageDescriptor);
-    rawImgWriteDescriptorLog(&rawImageDescriptor, rawImageFound, rawImageDiagnosticInstalled);
-
-    if(rawImageFound && !rawImageDiagnosticInstalled)
-    {
-        static const char diagnosticError[] =
-            "state=official-fallback-diagnostic-unsupported\n";
-        fileWrite(diagnosticError, "sdmc:/luma/logs/rawimg-backend-diag.txt",
-                  sizeof(diagnosticError) - 1);
-    }
+    patchRawImageBackend(pos, size, process9MemAddr);
 
     u32 pathLen;
     for(pathLen = 0; pathLen < sizeof(launchedPath)/2 && launchedPath[pathLen] != 0; pathLen++);

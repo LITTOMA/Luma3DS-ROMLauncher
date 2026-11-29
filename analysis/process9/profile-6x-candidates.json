@@ -1,0 +1,92 @@
+{
+  "sha256": "60AC93C7A75B60C93DF50A524ACB0E67A5717C609FCC1894AC16B3364A320F61",
+  "size": 449300,
+  "samples": [
+    "6.0.0-11-E-OLD",
+    "6.1.0-11-E-OLD",
+    "6.2.0-12-E-OLD",
+    "6.3.0-12-E-OLD"
+  ],
+  "representative": "6.0.0-11-E-OLD",
+  "baseAddress": "0x08028000",
+  "allCandidatesUnique": true,
+  "profileShape": "shared-helper-two-call-sites",
+  "candidates": {
+    "allocator": [
+      "0x0802B1D0"
+    ],
+    "noopRelease": [
+      "0x08028A10"
+    ],
+    "openCapture": [
+      "0x08079366"
+    ],
+    "statePostInit": [
+      "0x0805F8C6"
+    ],
+    "stateContinuation": [
+      "0x0805F8F2"
+    ],
+    "contentSizeCompare": [
+      "0x0806EDC2"
+    ],
+    "contentCheck": [
+      "0x0806ECBC"
+    ],
+    "digestHelper": [
+      "0x0806EE40"
+    ],
+    "digestMode1": [
+      "0x0806EEF8"
+    ],
+    "digestMode0": [
+      "0x0806F070"
+    ],
+    "digestVtableMode1": [],
+    "command45": [
+      "0x08089DD8"
+    ],
+    "backend": [
+      "0x08093888"
+    ]
+  },
+  "variants": {
+    "allocator": [
+      "legacy"
+    ],
+    "noopRelease": [
+      "legacy"
+    ],
+    "openCapture": [
+      "pre9"
+    ],
+    "statePostInit": [
+      "legacy"
+    ],
+    "stateContinuation": [
+      "legacy"
+    ],
+    "contentSizeCompare": [
+      "early-r5"
+    ],
+    "contentCheck": [
+      "9x"
+    ],
+    "digestHelper": [
+      "early"
+    ],
+    "digestMode1": [
+      "early"
+    ],
+    "digestMode0": [
+      "early"
+    ],
+    "digestVtableMode1": [],
+    "command45": [
+      "5x-8x-1A0"
+    ],
+    "backend": [
+      "zero-80"
+    ]
+  }
+}

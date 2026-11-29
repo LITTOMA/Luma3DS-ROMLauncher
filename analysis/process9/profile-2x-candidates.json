@@ -1,0 +1,258 @@
+[
+  {
+    "sha256": "4432CE89A3E78FAFF3F2FFD578783C923B16FD19D33C22B546660C52A4355B92",
+    "size": 413164,
+    "samples": [
+      "2.2.0-4-J-OLD"
+    ],
+    "representative": "2.2.0-4-J-OLD",
+    "baseAddress": "0x08030000",
+    "allCandidatesUnique": true,
+    "profileShape": "single-vtable-helper",
+    "candidates": {
+      "allocator": [
+        "0x08068DAC"
+      ],
+      "noopRelease": [
+        "0x080555A8"
+      ],
+      "openCapture": [
+        "0x0807541C"
+      ],
+      "statePostInit": [
+        "0x08065012"
+      ],
+      "stateContinuation": [
+        "0x0806502C"
+      ],
+      "contentSizeCompare": [
+        "0x0804953C"
+      ],
+      "contentCheck": [
+        "0x08049412"
+      ],
+      "digestHelper": [
+        "0x080495D2"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "0x08091704"
+      ],
+      "command45": [
+        "0x08089814"
+      ],
+      "backend": [
+        "0x08092B1C"
+      ]
+    },
+    "variants": {
+      "allocator": [
+        "legacy-2x"
+      ],
+      "noopRelease": [
+        "legacy-2x"
+      ],
+      "openCapture": [
+        "legacy-2x"
+      ],
+      "statePostInit": [
+        "legacy-2x"
+      ],
+      "stateContinuation": [
+        "legacy-2x"
+      ],
+      "contentSizeCompare": [
+        "legacy-2x"
+      ],
+      "contentCheck": [
+        "legacy-2x"
+      ],
+      "digestHelper": [
+        "legacy-2x-single-mode"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "direct-helper-pointer"
+      ],
+      "command45": [
+        "legacy-2x-15C-plus-shared"
+      ],
+      "backend": [
+        "zero-80"
+      ]
+    }
+  },
+  {
+    "sha256": "630201E6FAE3CB4BB694018B2A77FCE6FBE301A8E3CEADFB9844F682A9A6595F",
+    "size": 412684,
+    "samples": [
+      "2.0.0-2-E-OLD"
+    ],
+    "representative": "2.0.0-2-E-OLD",
+    "baseAddress": "0x08030000",
+    "allCandidatesUnique": true,
+    "profileShape": "single-vtable-helper",
+    "candidates": {
+      "allocator": [
+        "0x08068C00"
+      ],
+      "noopRelease": [
+        "0x08055460"
+      ],
+      "openCapture": [
+        "0x080752C8"
+      ],
+      "statePostInit": [
+        "0x08064F6E"
+      ],
+      "stateContinuation": [
+        "0x08064F88"
+      ],
+      "contentSizeCompare": [
+        "0x08049434"
+      ],
+      "contentCheck": [
+        "0x0804930A"
+      ],
+      "digestHelper": [
+        "0x080494CA"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "0x08091540"
+      ],
+      "command45": [
+        "0x08089650"
+      ],
+      "backend": [
+        "0x08092958"
+      ]
+    },
+    "variants": {
+      "allocator": [
+        "legacy-2x"
+      ],
+      "noopRelease": [
+        "legacy-2x"
+      ],
+      "openCapture": [
+        "legacy-2x"
+      ],
+      "statePostInit": [
+        "legacy-2x"
+      ],
+      "stateContinuation": [
+        "legacy-2x"
+      ],
+      "contentSizeCompare": [
+        "legacy-2x"
+      ],
+      "contentCheck": [
+        "legacy-2x"
+      ],
+      "digestHelper": [
+        "legacy-2x-single-mode"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "direct-helper-pointer"
+      ],
+      "command45": [
+        "legacy-2x-15C-plus-shared"
+      ],
+      "backend": [
+        "zero-80"
+      ]
+    }
+  },
+  {
+    "sha256": "CB5849EEFEC325691C1F0C4D801A2F8B38F88F34090B8E6C59AC38626820024A",
+    "size": 412940,
+    "samples": [
+      "2.1.0-3-E-OLD",
+      "2.1.0-4-E-OLD"
+    ],
+    "representative": "2.1.0-3-E-OLD",
+    "baseAddress": "0x08030000",
+    "allCandidatesUnique": true,
+    "profileShape": "single-vtable-helper",
+    "candidates": {
+      "allocator": [
+        "0x08068BF8"
+      ],
+      "noopRelease": [
+        "0x080554F8"
+      ],
+      "openCapture": [
+        "0x08075374"
+      ],
+      "statePostInit": [
+        "0x08064EE6"
+      ],
+      "stateContinuation": [
+        "0x08064F00"
+      ],
+      "contentSizeCompare": [
+        "0x08049448"
+      ],
+      "contentCheck": [
+        "0x0804931E"
+      ],
+      "digestHelper": [
+        "0x080494DE"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "0x0809162C"
+      ],
+      "command45": [
+        "0x0808973C"
+      ],
+      "backend": [
+        "0x08092A44"
+      ]
+    },
+    "variants": {
+      "allocator": [
+        "legacy-2x"
+      ],
+      "noopRelease": [
+        "legacy-2x"
+      ],
+      "openCapture": [
+        "legacy-2x"
+      ],
+      "statePostInit": [
+        "legacy-2x"
+      ],
+      "stateContinuation": [
+        "legacy-2x"
+      ],
+      "contentSizeCompare": [
+        "legacy-2x"
+      ],
+      "contentCheck": [
+        "legacy-2x"
+      ],
+      "digestHelper": [
+        "legacy-2x-single-mode"
+      ],
+      "digestMode1": [],
+      "digestMode0": [],
+      "digestVtableMode1": [
+        "direct-helper-pointer"
+      ],
+      "command45": [
+        "legacy-2x-15C-plus-shared"
+      ],
+      "backend": [
+        "zero-80"
+      ]
+    }
+  }
+]

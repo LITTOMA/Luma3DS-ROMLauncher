@@ -384,7 +384,7 @@ boot:
         case SAFE_FIRM:
         case SYSUPDATER_FIRM:
         case NATIVE_FIRM1X2X:
-            res = patch1x2xNativeAndSafeFirm();
+            res = patch1x2xNativeAndSafeFirm(firmType);
             break;
         case NATIVE_PROTOTYPE:
             res = patchPrototypeNative(nandType, doUnitinfoPatch);

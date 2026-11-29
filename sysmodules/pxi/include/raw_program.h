@@ -3,21 +3,25 @@
 #include <3ds.h>
 
 /*
- * One authoritative description of the fixed raw program.  Every word is
- * explicit so this structure has the same ABI in Rosalina and the PXI proxy.
- * PXI keeps the official SD media identity.  Process9 matches the same title
- * at ProgramContent open and substitutes only the NCCH byte source.
+ * One catalog entry for a raw program.  Every word is explicit so this
+ * structure has the same ABI in Rosalina and the PXI proxy.  PXI keeps the
+ * official SD media identity; Process9 selects the matching NCCH byte source
+ * by TitleID.
  */
 #define RAW_PROGRAM_MAGIC              0x47525052U /* "RPRG" */
-#define RAW_PROGRAM_ABI_VERSION        1U
+#define RAW_PROGRAM_ABI_VERSION        2U
 #define RAW_PROGRAM_FLAG_ENABLED       (1U << 0)
 #define RAW_PROGRAM_FLAG_NCSD          (1U << 1)
 
-#define RAW_PROGRAM_SOURCE_BOOT_3DS    1U
-#define RAW_PROGRAM_SOURCE_BOOT_CXI    2U
+#define RAW_PROGRAM_SOURCE_NCSD        1U
+#define RAW_PROGRAM_SOURCE_CXI         2U
 
-#define RAW_PROGRAM_CMD_SET            0x103U
-#define RAW_PROGRAM_CMD_GET            0x104U
+#define RAW_PROGRAM_MAX_ENTRIES        32U
+
+#define RAW_PROGRAM_CMD_BEGIN          0x103U
+#define RAW_PROGRAM_CMD_ADD            0x104U
+#define RAW_PROGRAM_CMD_COMMIT         0x105U
+#define RAW_PROGRAM_CMD_GET            0x106U
 
 typedef struct RawProgramRecord
 {
@@ -45,5 +49,8 @@ typedef struct RawProgramRecord
 
 void RawProgram_Init(void);
 bool RawProgram_IsReady(void);
-void RawProgram_Get(RawProgramRecord *record);
+u32 RawProgram_Count(void);
+bool RawProgram_GetAt(u32 index, RawProgramRecord *record);
+bool RawProgram_Find(u32 titleIdLow, u32 titleIdHigh,
+                     RawProgramRecord *record);
 bool RawProgram_HandleLocalCommand(u32 *cmdbuf);

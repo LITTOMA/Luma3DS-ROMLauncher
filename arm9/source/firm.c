@@ -770,7 +770,7 @@ u32 patchAgbFirm(bool loadFromStorage, bool doUnitinfoPatch)
     return ret;
 }
 
-u32 patch1x2xNativeAndSafeFirm(void)
+u32 patch1x2xNativeAndSafeFirm(FirmwareType firmType)
 {
     u8 *arm9Section = (u8 *)firm + firm->section[2].offset;
 
@@ -785,6 +785,12 @@ u32 patch1x2xNativeAndSafeFirm(void)
     u32 process9Size,
         process9MemAddr;
     u8 *process9Offset = getProcess9Info(arm9Section, firm->section[2].size, &process9Size, &process9MemAddr);
+
+    // The legacy FIRM path intentionally cannot use the old firmlaunch patch
+    // when Luma is loaded from SD.  Install only the independent raw-image
+    // backend for normal 1.x/2.x NATIVE_FIRM; SAFE/SYSUPDATER stays untouched.
+    if(firmType == NATIVE_FIRM1X2X)
+        patchRawImageBackend(process9Offset, process9Size, process9MemAddr);
 
     u32 kernel9Size = (u32)(process9Offset - arm9Section) - sizeof(Cxi) - 0x200,
         ret = 0;

@@ -244,11 +244,17 @@ static u32 findTextPayloadSpace(u8 *code, u32 textSize, u32 payloadSize)
 static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
                                u32 *fsTryOpenFile,
                                u32 *fsTryOpenDirectory,
+                               u32 *fsTryCreateFile,
+                               u32 *fsTryDeleteFile,
+                               u32 *fsTryCreateDirectory,
+                               u32 *fsTryDeleteDirectory,
                                u32 *fsCommitSaveData,
                                u32 chainedOpenFile)
 {
     *fsMountArchive = *fsTryOpenDirectory =
         *fsCommitSaveData = 0xFFFFFFFF;
+    *fsTryCreateFile = *fsTryDeleteFile =
+        *fsTryCreateDirectory = *fsTryDeleteDirectory = 0xFFFFFFFF;
     *fsTryOpenFile = chainedOpenFile;
 
     for(u32 addr = 0; addr <= size - 4; addr += 4)
@@ -271,9 +277,11 @@ static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
                 *fsMountArchive = findFunctionStart(code, addr);
         }
 
-        if(addr32[0] == 0xE351003A && addr <= size - 0x40)
+        if((addr32[0] == 0xE351003A ||
+            addr32[0] == 0xE350003A) && addr <= size - 0x40)
         {
             if(*fsTryOpenFile == 0xFFFFFFFF &&
+               addr32[0] == 0xE351003A &&
                addr32[1] == 0x1AFFFFFC &&
                addr32[0xD] == 0xE590C000 &&
                addr32[0xF] == 0xE12FFF3C)
@@ -284,6 +292,39 @@ static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
                addr32[0xC] == 0xE5903004 &&
                addr32[0xE] == 0xE12FFF33)
                 *fsTryOpenDirectory = findFunctionStart(code, addr);
+
+            // The older CTR-SDK exposes the remaining single-path archive
+            // operations as four separate mount-name resolvers.  Their
+            // vtable slots identify the operation while the shared colon
+            // loop identifies the path ABI.  These are optional because
+            // newer games can create files through OpenFile + FS_OPEN_CREATE.
+            if(*fsTryCreateFile == 0xFFFFFFFF &&
+               addr32[0] == 0xE351003A &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xD] == 0xE590C018 &&
+               addr32[0xF] == 0xE12FFF3C)
+                *fsTryCreateFile = findFunctionStart(code, addr);
+
+            if(*fsTryDeleteFile == 0xFFFFFFFF &&
+               addr32[0] == 0xE350003A &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xB] == 0xE5902008 &&
+               addr32[0xD] == 0xE12FFF32)
+                *fsTryDeleteFile = findFunctionStart(code, addr);
+
+            if(*fsTryCreateDirectory == 0xFFFFFFFF &&
+               addr32[0] == 0xE350003A &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xB] == 0xE590201C &&
+               addr32[0xD] == 0xE12FFF32)
+                *fsTryCreateDirectory = findFunctionStart(code, addr);
+
+            if(*fsTryDeleteDirectory == 0xFFFFFFFF &&
+               addr32[0] == 0xE350003A &&
+               addr32[1] == 0x1AFFFFFC &&
+               addr32[0xB] == 0xE5902010 &&
+               addr32[0xD] == 0xE12FFF32)
+                *fsTryDeleteDirectory = findFunctionStart(code, addr);
         }
 
         // Nintendo SDK SaveData shutdown helper.  It first issues the
@@ -292,28 +333,55 @@ static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
         // already persistent.  Locate the commit wrapper itself so the Raw
         // directory backend can replace it with a successful no-op without
         // weakening the subsequent unmount/cleanup path.
-        if(*fsCommitSaveData == 0xFFFFFFFF && addr <= size - 0x54 &&
-           addr32[0] == 0xE92D4010 &&
-           addr32[1] == 0xE24DD020 &&
-           (addr32[2] & 0xFF000000) == 0xEB000000 &&
-           addr32[3] == 0xE3500000 &&
-           addr32[4] == 0x059F003C &&
-           addr32[5] == 0x0A00000C &&
-           addr32[8] == 0xE59F0030 &&
-           addr32[9] == 0xE3A04000 &&
-           addr32[10] == 0xE5901010 &&
-           addr32[19] == 0xE28DD020 &&
-           addr32[20] == 0xE8BD8010)
-            *fsCommitSaveData = addr;
+        if(*fsCommitSaveData == 0xFFFFFFFF)
+        {
+            bool currentSdkSignature = addr <= size - 0x54 &&
+                                       addr32[0] == 0xE92D4010 &&
+                                       addr32[1] == 0xE24DD020 &&
+                                       (addr32[2] & 0xFF000000) == 0xEB000000 &&
+                                       addr32[3] == 0xE3500000 &&
+                                       addr32[4] == 0x059F003C &&
+                                       addr32[5] == 0x0A00000C &&
+                                       addr32[8] == 0xE59F0030 &&
+                                       addr32[9] == 0xE3A04000 &&
+                                       addr32[10] == 0xE5901010 &&
+                                       addr32[19] == 0xE28DD020 &&
+                                       addr32[20] == 0xE8BD8010;
 
-        if(*fsMountArchive != 0xFFFFFFFF &&
-           *fsTryOpenFile != 0xFFFFFFFF &&
-           *fsTryOpenDirectory != 0xFFFFFFFF &&
-           *fsCommitSaveData != 0xFFFFFFFF)
-            return true;
+            // Older CTR-SDK builds resolve the mount name themselves and
+            // call FSUSER_ControlArchive with action 1.  Match both that
+            // resolver's characteristic prefix and the action/epilogue so a
+            // generic path helper cannot be mistaken for CommitSaveData.
+            bool oldSdkSignature = addr <= size - 0x114 &&
+                                   addr32[0] == 0xE92D43F0 &&
+                                   addr32[1] == 0xE24DD024 &&
+                                   addr32[2] == 0xE3A07000 &&
+                                   addr32[3] == 0xE1A03007 &&
+                                   addr32[4] == 0xE1A06007 &&
+                                   addr32[5] == 0xE1A01007 &&
+                                   addr32[6] == 0xE19020D1 &&
+                                   addr32[7] == 0xE352003A &&
+                                   addr32[53] == 0xE3A03001 &&
+                                   (addr32[66] & 0xFF000000) == 0xEB000000 &&
+                                   addr32[67] == 0xE28DD024 &&
+                                   addr32[68] == 0xE8BD83F0;
+
+            if(currentSdkSignature || oldSdkSignature)
+                *fsCommitSaveData = addr;
+        }
+
     }
 
-    return false;
+    // Some early CTR-SDK applications never enumerate save directories and
+    // consequently do not link the OpenDirectory mount-name resolver at all.
+    // OpenFile is still mandatory because it is the minimum path operation
+    // needed by the directory-backed save archive.  Hook OpenDirectory when
+    // present, but do not reject a binary in which the API is genuinely
+    // absent.  The operation-specific vtable slot checks above prevent a
+    // different resolver from being mistaken for it.
+    return *fsMountArchive != 0xFFFFFFFF &&
+           *fsTryOpenFile != 0xFFFFFFFF &&
+           *fsCommitSaveData != 0xFFFFFFFF;
 }
 
 static inline bool findLayeredFsSymbols(u8 *code, u32 size, u32 *fsMountArchive, u32 *fsRegisterArchive, u32 *fsTryOpenFile, u32 *fsOpenFileDirectly, u32 *fsUnMountArchive)
@@ -734,11 +802,11 @@ exit:
 
 static bool rawSaveDirectoryIsActive(u64 progId, const char *savePath)
 {
-    static const char activePath[] = "/luma/roms/saves/.active";
+    static const char activePath[] = "/luma/saves/.active";
     char expectedTitleId[] = "0000000000000000";
-    char activeTitleId[16];
+    char catalogTitleId[16];
     IFile file;
-    u64 total = 0;
+    bool found = false;
 
     if(!isSdMode || !dirCheck(ARCHIVE_SDMC, savePath)) return false;
 
@@ -746,13 +814,22 @@ static bool rawSaveDirectoryIsActive(u64 progId, const char *savePath)
     if(R_FAILED(fileOpen(&file, ARCHIVE_SDMC, activePath, FS_OPEN_READ)))
         return false;
 
-    Result res = IFile_Read(&file, &total, activeTitleId,
-                            sizeof(activeTitleId));
+    for(;;)
+    {
+        u64 total = 0;
+        Result res = IFile_Read(&file, &total, catalogTitleId,
+                                sizeof(catalogTitleId));
+        if(R_FAILED(res) || total != sizeof(catalogTitleId))
+            break;
+        if(memcmp(catalogTitleId, expectedTitleId,
+                  sizeof(catalogTitleId)) == 0)
+        {
+            found = true;
+            break;
+        }
+    }
     IFile_Close(&file);
-
-    return R_SUCCEEDED(res) && total == sizeof(activeTitleId) &&
-           memcmp(activeTitleId, expectedTitleId,
-                  sizeof(activeTitleId)) == 0;
+    return found;
 }
 
 static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
@@ -773,20 +850,26 @@ static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
 static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
                                   u32 chainedOpenFile)
 {
-    char savePath[] = "/luma/roms/saves/0000000000000000";
+    char savePath[] = "/luma/saves/0000000000000000";
     progIdToStr(savePath + sizeof(savePath) - 2, progId);
 
-    // Rosalina publishes both the directory and the active RawProgram TID.
-    // Their conjunction prevents stale directories or installed titles from
-    // activating this patch.
+    // Rosalina publishes the current boot's complete RawProgram TID catalog.
+    // The per-title directory plus exact catalog membership prevents stale
+    // save directories or installed titles from activating this patch.
     if(!rawSaveDirectoryIsActive(progId, savePath)) return true;
 
     u32 fsMountArchive,
         fsTryOpenFile,
         fsTryOpenDirectory,
+        fsTryCreateFile,
+        fsTryDeleteFile,
+        fsTryCreateDirectory,
+        fsTryDeleteDirectory,
         fsCommitSaveData;
     if(!findSaveDirSymbols(code, textSize, &fsMountArchive, &fsTryOpenFile,
-                          &fsTryOpenDirectory, &fsCommitSaveData,
+                          &fsTryOpenDirectory, &fsTryCreateFile,
+                          &fsTryDeleteFile, &fsTryCreateDirectory,
+                          &fsTryDeleteDirectory, &fsCommitSaveData,
                           chainedOpenFile))
         return false;
 
@@ -805,6 +888,30 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
                          (u32)savedirRedirPatch;
     u32 directoryHookOffset = (u32)&savedirRedirPatchHookDirectory -
                               (u32)savedirRedirPatch;
+    const u8 *optionalEntries[] = {
+        savedirRedirPatchCreateFile,
+        savedirRedirPatchDeleteFile,
+        savedirRedirPatchCreateDirectory,
+        savedirRedirPatchDeleteDirectory,
+    };
+    u32 optionalFunctions[] = {
+        fsTryCreateFile,
+        fsTryDeleteFile,
+        fsTryCreateDirectory,
+        fsTryDeleteDirectory,
+    };
+    u32 *optionalSubstituted[] = {
+        &savedirRedirPatchSubstitutedCreateFile,
+        &savedirRedirPatchSubstitutedDeleteFile,
+        &savedirRedirPatchSubstitutedCreateDirectory,
+        &savedirRedirPatchSubstitutedDeleteDirectory,
+    };
+    u32 *optionalHooks[] = {
+        &savedirRedirPatchHookCreateFile,
+        &savedirRedirPatchHookDeleteFile,
+        &savedirRedirPatchHookCreateDirectory,
+        &savedirRedirPatchHookDeleteDirectory,
+    };
 
     u32 fileInstruction = *(u32 *)(code + fsTryOpenFile);
     if(chainedOpenFile != 0xFFFFFFFF)
@@ -824,11 +931,23 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
         savedirRedirPatchSubstitutedFile = fileInstruction;
     savedirRedirPatchHookFile = MAKE_BRANCH(payloadOffset + fileHookOffset,
                                             fsTryOpenFile + 4);
-    savedirRedirPatchSubstitutedDirectory =
-        *(u32 *)(code + fsTryOpenDirectory);
-    savedirRedirPatchHookDirectory =
-        MAKE_BRANCH(payloadOffset + directoryHookOffset,
-                    fsTryOpenDirectory + 4);
+    if(fsTryOpenDirectory != 0xFFFFFFFF)
+    {
+        savedirRedirPatchSubstitutedDirectory =
+            *(u32 *)(code + fsTryOpenDirectory);
+        savedirRedirPatchHookDirectory =
+            MAKE_BRANCH(payloadOffset + directoryHookOffset,
+                        fsTryOpenDirectory + 4);
+    }
+    for(u32 i = 0; i < 4; i++)
+    {
+        if(optionalFunctions[i] == 0xFFFFFFFF) continue;
+        u32 hookOffset = (u32)optionalHooks[i] -
+                         (u32)savedirRedirPatch;
+        *optionalSubstituted[i] = *(u32 *)(code + optionalFunctions[i]);
+        *optionalHooks[i] = MAKE_BRANCH(payloadOffset + hookOffset,
+                                        optionalFunctions[i] + 4);
+    }
     memcpy(savedirRedirPatchTitleId, "0000000000000000", 16);
     progIdToStr(savedirRedirPatchTitleId + 15, progId);
 
@@ -840,9 +959,18 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
     // the original caller still proceeds through its normal data: unmount.
     *(u32 *)(code + fsTryOpenFile) =
         MAKE_BRANCH(fsTryOpenFile, payloadOffset);
-    *(u32 *)(code + fsTryOpenDirectory) =
-        MAKE_BRANCH(fsTryOpenDirectory,
-                    payloadOffset + directoryEntryOffset);
+    if(fsTryOpenDirectory != 0xFFFFFFFF)
+        *(u32 *)(code + fsTryOpenDirectory) =
+            MAKE_BRANCH(fsTryOpenDirectory,
+                        payloadOffset + directoryEntryOffset);
+    for(u32 i = 0; i < 4; i++)
+    {
+        if(optionalFunctions[i] == 0xFFFFFFFF) continue;
+        u32 entryOffset = (u32)optionalEntries[i] -
+                          (u32)savedirRedirPatch;
+        *(u32 *)(code + optionalFunctions[i]) =
+            MAKE_BRANCH(optionalFunctions[i], payloadOffset + entryOffset);
+    }
     *(u32 *)(code + fsCommitSaveData) = 0xE3A00000; // mov r0, #0
     *(u32 *)(code + fsCommitSaveData + 4) = 0xE12FFF1E; // bx lr
     *(u32 *)(code + saveMountId) = 0xE3A01009;

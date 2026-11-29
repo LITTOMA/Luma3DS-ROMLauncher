@@ -70,6 +70,7 @@ Result PxiTraceClient_Clear(void)
 }
 
 Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
+                                      u32 titleIdLow, u32 titleIdHigh,
                                       u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS])
 {
     Handle handle = 0;
@@ -78,12 +79,14 @@ Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
         return res;
 
     u32 *cmdbuf = getThreadCommandBuffer();
-    cmdbuf[0] = IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 5, 0);
+    cmdbuf[0] = IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 7, 0);
     cmdbuf[1] = action;
     cmdbuf[2] = (u32)ncchOffset;
     cmdbuf[3] = (u32)(ncchOffset >> 32);
     cmdbuf[4] = (u32)ncchSize;
     cmdbuf[5] = (u32)(ncchSize >> 32);
+    cmdbuf[6] = titleIdLow;
+    cmdbuf[7] = titleIdHigh;
 
     res = svcSendSyncRequest(handle);
     if(R_SUCCEEDED(res))
@@ -124,6 +127,7 @@ Result PxiTraceClient_RawImageControl(u32 action, u64 ncchOffset, u64 ncchSize,
 Result PxiTraceClient_GetRawImageDiagnostic(u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS])
 {
     Result res = PxiTraceClient_RawImageControl(RAWIMG_ACTION_STATUS, 0, 0,
+                                                0, 0,
                                                 snapshot);
     if(R_SUCCEEDED(res) && g_rawImageDiagnosticFlags == 1)
     {
@@ -136,7 +140,7 @@ Result PxiTraceClient_GetRawImageDiagnostic(u32 snapshot[RAWIMG_DIAGNOSTIC_WORDS
     return res;
 }
 
-Result PxiTraceClient_SetRawProgram(RawProgramRecord *record)
+Result PxiTraceClient_BeginRawPrograms(u32 *generation)
 {
     Handle handle = 0;
     Result res = srvGetServiceHandle(&handle, "pxi:dev");
@@ -144,20 +148,18 @@ Result PxiTraceClient_SetRawProgram(RawProgramRecord *record)
         return res;
 
     u32 *cmdbuf = getThreadCommandBuffer();
-    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_SET,
-                               RAW_PROGRAM_RECORD_WORDS, 0);
-    memcpy(cmdbuf + 1, record, sizeof(*record));
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_BEGIN, 0, 0);
 
     res = svcSendSyncRequest(handle);
     if(R_SUCCEEDED(res))
     {
-        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_SET, 2, 0))
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_BEGIN, 2, 0))
             res = (Result)-1;
         else
         {
             res = cmdbuf[1];
-            if(R_SUCCEEDED(res))
-                record->generation = cmdbuf[2];
+            if(R_SUCCEEDED(res) && generation != NULL)
+                *generation = cmdbuf[2];
         }
     }
 
@@ -165,7 +167,7 @@ Result PxiTraceClient_SetRawProgram(RawProgramRecord *record)
     return res;
 }
 
-Result PxiTraceClient_GetRawProgram(RawProgramRecord *record)
+Result PxiTraceClient_AddRawProgram(RawProgramRecord *record, u32 *index)
 {
     Handle handle = 0;
     Result res = srvGetServiceHandle(&handle, "pxi:dev");
@@ -173,7 +175,72 @@ Result PxiTraceClient_GetRawProgram(RawProgramRecord *record)
         return res;
 
     u32 *cmdbuf = getThreadCommandBuffer();
-    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_GET, 0, 0);
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_ADD,
+                               RAW_PROGRAM_RECORD_WORDS, 0);
+    memcpy(cmdbuf + 1, record, sizeof(*record));
+
+    res = svcSendSyncRequest(handle);
+    if(R_SUCCEEDED(res))
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_ADD, 3, 0))
+            res = (Result)-1;
+        else
+        {
+            res = cmdbuf[1];
+            if(R_SUCCEEDED(res))
+            {
+                if(index != NULL)
+                    *index = cmdbuf[2];
+                record->generation = cmdbuf[3];
+            }
+        }
+    }
+
+    svcCloseHandle(handle);
+    return res;
+}
+
+Result PxiTraceClient_CommitRawPrograms(u32 *count, u32 *generation)
+{
+    Handle handle = 0;
+    Result res = srvGetServiceHandle(&handle, "pxi:dev");
+    if(R_FAILED(res))
+        return res;
+
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_COMMIT, 0, 0);
+    res = svcSendSyncRequest(handle);
+    if(R_SUCCEEDED(res))
+    {
+        if(cmdbuf[0] != IPC_MakeHeader(RAW_PROGRAM_CMD_COMMIT, 3, 0))
+            res = (Result)-1;
+        else
+        {
+            res = cmdbuf[1];
+            if(R_SUCCEEDED(res))
+            {
+                if(count != NULL)
+                    *count = cmdbuf[2];
+                if(generation != NULL)
+                    *generation = cmdbuf[3];
+            }
+        }
+    }
+
+    svcCloseHandle(handle);
+    return res;
+}
+
+Result PxiTraceClient_GetRawProgram(u32 index, RawProgramRecord *record)
+{
+    Handle handle = 0;
+    Result res = srvGetServiceHandle(&handle, "pxi:dev");
+    if(R_FAILED(res))
+        return res;
+
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(RAW_PROGRAM_CMD_GET, 1, 0);
+    cmdbuf[1] = index;
     res = svcSendSyncRequest(handle);
     if(R_SUCCEEDED(res))
     {

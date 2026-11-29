@@ -1,0 +1,181 @@
+[
+  {
+    "sha256": "7D09082F68508F8951359C904EC17790EF64F6DF7FAED0CEBB63AF799CB5FA6D",
+    "size": 449684,
+    "samples": [
+      "7.2.0-17-E-OLD"
+    ],
+    "representative": "7.2.0-17-E-OLD",
+    "baseAddress": "0x08028000",
+    "allCandidatesUnique": true,
+    "profileShape": "shared-helper-two-call-sites",
+    "candidates": {
+      "allocator": [
+        "0x0802B0F0"
+      ],
+      "noopRelease": [
+        "0x08028978"
+      ],
+      "openCapture": [
+        "0x080793B2"
+      ],
+      "statePostInit": [
+        "0x0805F75A"
+      ],
+      "stateContinuation": [
+        "0x0805F786"
+      ],
+      "contentSizeCompare": [
+        "0x0806EB26"
+      ],
+      "contentCheck": [
+        "0x0806EA20"
+      ],
+      "digestHelper": [
+        "0x0806EBA4"
+      ],
+      "digestMode1": [
+        "0x0806EC5C"
+      ],
+      "digestMode0": [
+        "0x0806EDD4"
+      ],
+      "digestVtableMode1": [],
+      "command45": [
+        "0x08089F5C"
+      ],
+      "backend": [
+        "0x08093A0C"
+      ]
+    },
+    "variants": {
+      "allocator": [
+        "legacy"
+      ],
+      "noopRelease": [
+        "legacy"
+      ],
+      "openCapture": [
+        "pre9"
+      ],
+      "statePostInit": [
+        "legacy"
+      ],
+      "stateContinuation": [
+        "legacy"
+      ],
+      "contentSizeCompare": [
+        "early-r5"
+      ],
+      "contentCheck": [
+        "9x"
+      ],
+      "digestHelper": [
+        "early"
+      ],
+      "digestMode1": [
+        "early"
+      ],
+      "digestMode0": [
+        "early"
+      ],
+      "digestVtableMode1": [],
+      "command45": [
+        "5x-8x-1A0"
+      ],
+      "backend": [
+        "zero-80"
+      ]
+    }
+  },
+  {
+    "sha256": "A3214CAB5E4700499EEDDAF6C9E77FE425367006DDFBECD369FB107A422983BB",
+    "size": 449684,
+    "samples": [
+      "7.0.0-13-E-OLD",
+      "7.1.0-16-E-OLD"
+    ],
+    "representative": "7.0.0-13-E-OLD",
+    "baseAddress": "0x08028000",
+    "allCandidatesUnique": true,
+    "profileShape": "shared-helper-two-call-sites",
+    "candidates": {
+      "allocator": [
+        "0x0802B0F0"
+      ],
+      "noopRelease": [
+        "0x08028978"
+      ],
+      "openCapture": [
+        "0x080793AE"
+      ],
+      "statePostInit": [
+        "0x0805F756"
+      ],
+      "stateContinuation": [
+        "0x0805F782"
+      ],
+      "contentSizeCompare": [
+        "0x0806EB22"
+      ],
+      "contentCheck": [
+        "0x0806EA1C"
+      ],
+      "digestHelper": [
+        "0x0806EBA0"
+      ],
+      "digestMode1": [
+        "0x0806EC58"
+      ],
+      "digestMode0": [
+        "0x0806EDD0"
+      ],
+      "digestVtableMode1": [],
+      "command45": [
+        "0x08089F58"
+      ],
+      "backend": [
+        "0x08093A08"
+      ]
+    },
+    "variants": {
+      "allocator": [
+        "legacy"
+      ],
+      "noopRelease": [
+        "legacy"
+      ],
+      "openCapture": [
+        "pre9"
+      ],
+      "statePostInit": [
+        "legacy"
+      ],
+      "stateContinuation": [
+        "legacy"
+      ],
+      "contentSizeCompare": [
+        "early-r5"
+      ],
+      "contentCheck": [
+        "9x"
+      ],
+      "digestHelper": [
+        "early"
+      ],
+      "digestMode1": [
+        "early"
+      ],
+      "digestMode0": [
+        "early"
+      ],
+      "digestVtableMode1": [],
+      "command45": [
+        "5x-8x-1A0"
+      ],
+      "backend": [
+        "zero-80"
+      ]
+    }
+  }
+]

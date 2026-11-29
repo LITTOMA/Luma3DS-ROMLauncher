@@ -262,8 +262,9 @@ void sender(void)
                 {
                     // PxiFS services have one official long-lived session, so
                     // route the raw-image control request from pxi:dev through
-                    // FSPXI.  The five words are action, NCCH offset and size.
-                    if(cmdbuf[0] != IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 5, 0))
+                    // FSPXI.  The seven words are action, NCCH offset/size,
+                    // and the exact raw TitleID for the captured SD file.
+                    if(cmdbuf[0] != IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 7, 0))
                     {
                         cmdbuf[0] = IPC_MakeHeader(PXI_TRACE_CMD_RAWIMG_DIAG, 1, 0);
                         cmdbuf[1] = (Result)-1;
@@ -273,7 +274,7 @@ void sender(void)
                     }
 
                     data->arm9ServiceId = 1; // PxiFS0 on the ARM9 transport
-                    cmdbuf[0] = IPC_MakeHeader(0x45, 5, 0);
+                    cmdbuf[0] = IPC_MakeHeader(0x45, 7, 0);
                 }
 
                 if(!(serviceId == 0 && (cmdbuf[0] >> 16) == 5)) //if not pxi:mc 5

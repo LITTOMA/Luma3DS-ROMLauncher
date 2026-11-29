@@ -34,6 +34,6 @@ void loadHomebrewFirm(u32 pressed);
 u32 patchNativeFirm(u32 firmVersion, FirmwareSource nandType, bool loadFromStorage, bool isFirmProtEnabled, bool needToInitSd, bool doUnitinfoPatch);
 u32 patchTwlFirm(u32 firmVersion, bool loadFromStorage, bool doUnitinfoPatch);
 u32 patchAgbFirm(bool loadFromStorage, bool doUnitinfoPatch);
-u32 patch1x2xNativeAndSafeFirm(void);
+u32 patch1x2xNativeAndSafeFirm(FirmwareType firmType);
 u32 patchPrototypeNative(FirmwareSource nandType, bool doUnitinfoPatch);
 void launchFirm(int argc, char **argv);

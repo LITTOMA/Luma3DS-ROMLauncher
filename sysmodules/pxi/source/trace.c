@@ -333,10 +333,8 @@ bool PxiTrace_HandleVirtualTitleInfo(u32 serviceId, u32 *buffer,
                                      const u32 pxiBufferTables[4],
                                      const u32 pxiBufferSizes[4])
 {
-    RawProgramRecord rawProgram;
     if(!VIRTUAL_TITLE_BOOT_INJECTION || !RawProgram_IsReady())
         return false;
-    RawProgram_Get(&rawProgram);
 
     g_virtualFlags = 0x00010000;
     g_virtualIoTransferred = 0;
@@ -350,7 +348,7 @@ bool PxiTrace_HandleVirtualTitleInfo(u32 serviceId, u32 *buffer,
     memset(g_virtualFrontWords, 0, sizeof(g_virtualFrontWords));
 
     if(serviceId != 7 || buffer[0] != IPC_MakeHeader(3, 2, 4) ||
-       (buffer[1] & 0xFF) != rawProgram.mediaType || buffer[2] != 1 ||
+       (buffer[1] & 0xFF) != MEDIATYPE_SD || buffer[2] != 1 ||
        pxiBufferSizes[0] < sizeof(u64) || pxiBufferSizes[1] < 6 * sizeof(u32))
         return false;
 
@@ -360,9 +358,9 @@ bool PxiTrace_HandleVirtualTitleInfo(u32 serviceId, u32 *buffer,
     g_virtualIoTransferred = pxiPhysicalIo(
         pxiBufferTables[0], pxiBufferSizes[0], 0, titleId, sizeof(titleId), false
     );
+    RawProgramRecord rawProgram;
     if(g_virtualIoTransferred != sizeof(titleId) ||
-       titleId[0] != rawProgram.titleIdLow ||
-       titleId[1] != rawProgram.titleIdHigh)
+       !RawProgram_Find(titleId[0], titleId[1], &rawProgram))
         return false;
 
     g_virtualFlags |= 0x00040000;
@@ -397,10 +395,9 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
                                       u32 *reply, const u32 pxiBufferTables[4],
                                       const u32 pxiBufferSizes[4])
 {
-    RawProgramRecord rawProgram;
     if(!VIRTUAL_TITLE_BOOT_INJECTION || !RawProgram_IsReady())
         return 0;
-    RawProgram_Get(&rawProgram);
+    u32 rawProgramCount = RawProgram_Count();
 
     g_virtualFlags = 1;
     g_virtualIoTransferred = 0;
@@ -420,32 +417,45 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
         return 0;
     g_virtualFlags |= 4;
 
-    if(requestCommandId == 1 && requestParam1 == rawProgram.mediaType &&
+    if(requestCommandId == 1 && (requestParam1 & 0xFF) == MEDIATYPE_SD &&
        reply[0] == IPC_MakeHeader(1, 2, 0))
     {
         g_virtualFlags |= 0x10;
-        reply[2]++;
+        reply[2] += rawProgramCount;
         g_virtualResponseCount = reply[2];
         g_virtualFlags |= 0x20;
     }
-    else if(requestCommandId == 2 && requestParam2 == rawProgram.mediaType &&
+    else if(requestCommandId == 2 && (requestParam2 & 0xFF) == MEDIATYPE_SD &&
             reply[0] == IPC_MakeHeader(2, 2, 1))
     {
         g_virtualFlags |= 0x100;
         u32 capacity = requestParam1;
         u32 count = reply[2];
-        u32 titleId[2] = {rawProgram.titleIdLow, rawProgram.titleIdHigh};
-        if(count < capacity && (u64)(count + 1) * sizeof(u64) <= pxiBufferSizes[0])
+        for(u32 i = 0; i < rawProgramCount; i++)
         {
-            g_virtualFlags |= 0x200;
-            if(pxiPhysicalInjectIdAtFront(
+            RawProgramRecord rawProgram;
+            if(!RawProgram_GetAt(i, &rawProgram))
+                break;
+            u32 titleId[2] = {
+                rawProgram.titleIdLow, rawProgram.titleIdHigh
+            };
+            if(pxiPhysicalIdListContains(
                    pxiBufferTables[0], pxiBufferSizes[0], count, titleId))
-                g_virtualFlags |= 0x800;
+                continue;
+            if(count >= capacity ||
+               (u64)(count + 1) * sizeof(u64) > pxiBufferSizes[0])
+                break;
+            g_virtualFlags |= 0x200;
+            if(!pxiPhysicalInjectIdAtFront(
+                   pxiBufferTables[0], pxiBufferSizes[0], count, titleId))
+                break;
+            count++;
+            g_virtualFlags |= 0x800;
         }
-        if((g_virtualFlags & 0x800) != 0)
+        if(count != reply[2])
         {
-            reply[2] = count + 1;
-            g_virtualResponseCount = count + 1;
+            reply[2] = count;
+            g_virtualResponseCount = count;
             g_virtualAmTraceBudget = 128;
             g_virtualFlags |= 0x400;
         }
@@ -453,7 +463,7 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
     else if(requestCommandId == 0x0E && reply[0] == IPC_MakeHeader(0x0E, 2, 0))
     {
         g_virtualFlags |= 0x1000;
-        reply[2]++;
+        reply[2] += rawProgramCount;
         g_virtualResponseCount = reply[2];
         g_virtualFlags |= 0x2000;
     }
@@ -463,35 +473,42 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
         g_virtualFlags |= 0x10000;
         u32 capacity = requestParam1;
         u32 count = reply[2];
-        u32 ticketTitleId[2] = {
-            rawProgram.titleIdLow, rawProgram.titleIdHigh
-        };
-
-        if(pxiPhysicalIdListContains(
-               pxiBufferTables[0], pxiBufferSizes[0], count, ticketTitleId))
+        for(u32 i = 0; i < rawProgramCount; i++)
         {
-            // A real leftover ticket already satisfies this enumeration.
-            g_virtualFlags |= 0x80000;
-        }
-        else if(count < capacity &&
-                (u64)(count + 1) * sizeof(u64) <= pxiBufferSizes[0])
-        {
-            g_virtualFlags |= 0x20000;
-            if(pxiPhysicalInjectIdAtFront(
+            RawProgramRecord rawProgram;
+            if(!RawProgram_GetAt(i, &rawProgram))
+                break;
+            u32 ticketTitleId[2] = {
+                rawProgram.titleIdLow, rawProgram.titleIdHigh
+            };
+            if(pxiPhysicalIdListContains(
                    pxiBufferTables[0], pxiBufferSizes[0], count, ticketTitleId))
             {
-                reply[2] = count + 1;
-                g_virtualResponseCount = count + 1;
-                g_virtualFlags |= 0x40000;
+                g_virtualFlags |= 0x80000;
+                continue;
             }
+            if(count >= capacity ||
+               (u64)(count + 1) * sizeof(u64) > pxiBufferSizes[0])
+                break;
+            g_virtualFlags |= 0x20000;
+            if(!pxiPhysicalInjectIdAtFront(
+                   pxiBufferTables[0], pxiBufferSizes[0], count, ticketTitleId))
+                break;
+            count++;
+            g_virtualFlags |= 0x40000;
+        }
+        if(count != reply[2])
+        {
+            reply[2] = count;
+            g_virtualResponseCount = count;
         }
     }
     else if(requestCommandId == 0x56 &&
-            requestParam1 == rawProgram.titleIdLow &&
-            requestParam2 == rawProgram.titleIdHigh &&
             (requestParam3 & 0xFFFF) == 0 &&
             reply[0] == IPC_MakeHeader(0x56, 2, 0))
     {
+        if(!RawProgram_Find(requestParam1, requestParam2, NULL))
+            return 0;
         // Process9's CheckContentRights reply stores hasRights in the low
         // byte of word 2.  Preserve the other three bytes written by the
         // official dispatcher and grant only content index 0 of the active
