@@ -202,6 +202,9 @@ savedirRedirPatchCustomPath:
     .ascii  "data:/luma/saves/"
 .global savedirRedirPatchTitleId
 savedirRedirPatchTitleId:
+    .ascii  "0000000000000000/"
+.global savedirRedirPatchRomId
+savedirRedirPatchRomId:
     .ascii  "0000000000000000\0"
 
 .balign 4

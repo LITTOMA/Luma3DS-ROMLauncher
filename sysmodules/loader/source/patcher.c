@@ -800,15 +800,16 @@ exit:
     return ret;
 }
 
-static bool rawSaveDirectoryIsActive(u64 progId, const char *savePath)
+static bool rawSaveDirectoryIsActive(u64 progId, char romId[17])
 {
     static const char activePath[] = "/luma/saves/.active";
     char expectedTitleId[] = "0000000000000000";
-    char catalogTitleId[16];
+    char catalogRecord[32];
+    char savePath[] = "/luma/saves/0000000000000000/0000000000000000";
     IFile file;
     bool found = false;
 
-    if(!isSdMode || !dirCheck(ARCHIVE_SDMC, savePath)) return false;
+    if(!isSdMode) return false;
 
     progIdToStr(expectedTitleId + sizeof(expectedTitleId) - 2, progId);
     if(R_FAILED(fileOpen(&file, ARCHIVE_SDMC, activePath, FS_OPEN_READ)))
@@ -817,14 +818,25 @@ static bool rawSaveDirectoryIsActive(u64 progId, const char *savePath)
     for(;;)
     {
         u64 total = 0;
-        Result res = IFile_Read(&file, &total, catalogTitleId,
-                                sizeof(catalogTitleId));
-        if(R_FAILED(res) || total != sizeof(catalogTitleId))
+        Result res = IFile_Read(&file, &total, catalogRecord,
+                                sizeof(catalogRecord));
+        if(R_FAILED(res) || total != sizeof(catalogRecord))
             break;
-        if(memcmp(catalogTitleId, expectedTitleId,
-                  sizeof(catalogTitleId)) == 0)
+        if(memcmp(catalogRecord, expectedTitleId, 16) == 0)
         {
-            found = true;
+            bool valid = true;
+            for(u32 i = 16; i < 32; i++)
+                if(!((catalogRecord[i] >= '0' && catalogRecord[i] <= '9') ||
+                     (catalogRecord[i] >= 'A' && catalogRecord[i] <= 'F')))
+                    valid = false;
+            if(valid)
+            {
+                memcpy(romId, catalogRecord + 16, 16);
+                romId[16] = 0;
+                memcpy(savePath + 12, expectedTitleId, 16);
+                memcpy(savePath + 29, romId, 16);
+                found = dirCheck(ARCHIVE_SDMC, savePath);
+            }
             break;
         }
     }
@@ -850,13 +862,12 @@ static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
 static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
                                   u32 chainedOpenFile)
 {
-    char savePath[] = "/luma/saves/0000000000000000";
-    progIdToStr(savePath + sizeof(savePath) - 2, progId);
+    char romId[17];
 
-    // Rosalina publishes the current boot's complete RawProgram TID catalog.
-    // The per-title directory plus exact catalog membership prevents stale
-    // save directories or installed titles from activating this patch.
-    if(!rawSaveDirectoryIsActive(progId, savePath)) return true;
+    // Rosalina publishes the current boot's exact TID/RomId pairs.  Matching
+    // both identities prevents another variant of the same title from using
+    // this directory-backed save patch accidentally.
+    if(!rawSaveDirectoryIsActive(progId, romId)) return true;
 
     u32 fsMountArchive,
         fsTryOpenFile,
@@ -950,6 +961,7 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
     }
     memcpy(savedirRedirPatchTitleId, "0000000000000000", 16);
     progIdToStr(savedirRedirPatchTitleId + 15, progId);
+    memcpy(savedirRedirPatchRomId, romId, 16);
 
     memcpy(code + payloadOffset, savedirRedirPatch,
            savedirRedirPatchSize);

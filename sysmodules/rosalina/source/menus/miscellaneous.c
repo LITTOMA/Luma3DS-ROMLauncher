@@ -1647,7 +1647,10 @@ static Result MiscellaneousMenu_PrepareRawSaveCatalog(
     const RawImageMenuInfo *infos, u32 count)
 {
     char titleId[17];
+    char romId[17];
     char titlePath[] = RAWIMG_SAVE_DIRECTORY "/0000000000000000";
+    char variantPath[] =
+        RAWIMG_SAVE_DIRECTORY "/0000000000000000/0000000000000000";
     FS_Archive archive = 0;
     IFile marker = {0};
     u64 written = 0;
@@ -1671,6 +1674,14 @@ static Result MiscellaneousMenu_PrepareRawSaveCatalog(
         memcpy(titlePath + sizeof(titlePath) - sizeof(titleId), titleId,
                sizeof(titleId));
         res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, titlePath);
+        if(R_SUCCEEDED(res))
+        {
+            MiscellaneousMenu_FormatRawHex64(romId, infos[i].romId);
+            memcpy(variantPath + 12, titleId, 16);
+            memcpy(variantPath + 29, romId, sizeof(romId));
+            res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive,
+                                                             variantPath);
+        }
     }
     if(R_SUCCEEDED(res))
         res = IFile_OpenFromArchive(
@@ -1683,13 +1694,21 @@ static Result MiscellaneousMenu_PrepareRawSaveCatalog(
     {
         MiscellaneousMenu_FormatRawTitleId(titleId, infos[i].titleIdLow,
                                             infos[i].titleIdHigh);
+        MiscellaneousMenu_FormatRawHex64(romId, infos[i].romId);
         written = 0;
         res = IFile_Write(&marker, &written, titleId, 16, 0);
         if(R_SUCCEEDED(res) && written != 16)
             res = (Result)-1;
+        if(R_SUCCEEDED(res))
+        {
+            written = 0;
+            res = IFile_Write(&marker, &written, romId, 16, 0);
+            if(R_SUCCEEDED(res) && written != 16)
+                res = (Result)-1;
+        }
     }
     if(R_SUCCEEDED(res))
-        res = IFile_SetSize(&marker, 16 * count);
+        res = IFile_SetSize(&marker, 32 * count);
     if(R_SUCCEEDED(res))
         res = IFile_Flush(&marker);
 
