@@ -36,6 +36,36 @@ Once boot9strap has been installed, simply download the [latest release archive]
 ## Basic usage
 **The main Luma3DS configuration menu** can be accessed by pressing <kbd>Select</kbd> at boot. The configuration file is stored in `/luma/config.ini` on the SD card (or `/rw/luma/config.ini` on the CTRNAND partition if Luma3DS has been launched from the CTRNAND partition, which happens when SD card is missing).
 
+### Direct ROM launcher
+
+`Luma3DS-ROMLauncher` scans the top level of `sdmc:/games` at boot and exposes
+up to 32 unique TitleIDs from as many as 96 executable `.3ds`, `.cxi`, or
+`.cia` images to HOME Menu. Images sharing a real TitleID are grouped as ROM
+variants and still appear as one HOME Menu title. The stable default is the
+first normalized full path; an explicit choice is stored in
+`sdmc:/luma/config/romlauncher.cfg`.
+
+Use **Rosalina → ROM Launcher → Select ROM variant** to change the selected
+image. A reboot is currently required so icon, banner, executable code, and
+RomFS are all rebuilt from the same selected image. Each image has a stable
+RomId derived from its normalized path, file size, and container/NCCH identity.
+Directory saves are isolated under
+`sdmc:/luma/saves/<TitleID>/<RomId>`.
+
+NCCH content may use the normal supported encryption, fixed/zero-key encryption,
+or the NCCH no-crypto format. CIA files are read without installation, but their
+outer content layer must already be decrypted. CIA title-key AES-CBC content
+encryption is deliberately rejected; this restriction is independent of the
+encryption mode used by the NCCH inside the CIA. A CIA is accepted only when it
+is a normal `00040000` application and TMD content index 0 is an executable CXI;
+update (`0004000E`) and DLC (`0004008C`) CIAs are not exposed as games.
+
+Installed updates still use the normal system launch composition. The raw image
+supplies the base title, while an installed update with the matching low TitleID
+continues through the official installed-content path. The update ExeFS/exheader
+therefore supplies the running program and the base RomFS remains available;
+update RomFS, when present, is exposed through the normal update-RomFS path.
+
 **The chainloader menu** is accessed by pressing <kbd>Start</kbd> at boot, or from the configuration menu. Payloads are expected to be located in `/luma/payloads` with the `.firm` extension; if there is only one such payload, the aforementionned selection menu will be skipped. Hotkeys can be assigned to payload, for example `x_test.firm` will be chainloaded when <kbd>X</kbd> is pressed at boot.
 
 **The overlay menu, Rosalina**, has a default button combination: <kbd>L+Down+Select</kbd>. For greater flexbility, most Rosalina menu settings aren't saved automatically, hence the "Save settings" option.
