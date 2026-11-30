@@ -30,6 +30,7 @@
 #include "menu.h"
 
 extern Menu miscellaneousMenu;
+extern Menu romLauncherMenu;
 extern int lastNtpTzOffset;
 
 void MiscellaneousMenu_SwitchBoot3dsxTargetTitle(void);
@@ -42,4 +43,5 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void);
 void MiscellaneousMenu_ArmRawImageTest(void);
 void MiscellaneousMenu_ClearPxiTrace(void);
 void MiscellaneousMenu_DumpPxiTrace(void);
+void MiscellaneousMenu_SelectRawVariant(void);
 Result MiscellaneousMenu_WritePxiTraceFile(u32 *outCount, u32 *outDropped);

@@ -22,7 +22,8 @@ static bool rawProgramRecordIsValid(const RawProgramRecord *record)
            record->mediaType <= MEDIATYPE_GAME_CARD &&
            record->partitionIndex < 8 &&
            (record->sourceKind == RAW_PROGRAM_SOURCE_NCSD ||
-            record->sourceKind == RAW_PROGRAM_SOURCE_CXI) &&
+            record->sourceKind == RAW_PROGRAM_SOURCE_CXI ||
+            record->sourceKind == RAW_PROGRAM_SOURCE_CIA) &&
            ncchSize >= 0x200 && ncchOffset <= fileSize &&
            ncchSize <= fileSize - ncchOffset;
 }

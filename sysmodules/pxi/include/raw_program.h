@@ -9,12 +9,17 @@
  * by TitleID.
  */
 #define RAW_PROGRAM_MAGIC              0x47525052U /* "RPRG" */
-#define RAW_PROGRAM_ABI_VERSION        2U
+#define RAW_PROGRAM_ABI_VERSION        3U
 #define RAW_PROGRAM_FLAG_ENABLED       (1U << 0)
 #define RAW_PROGRAM_FLAG_NCSD          (1U << 1)
+#define RAW_PROGRAM_FLAG_CIA           (1U << 2)
+#define RAW_PROGRAM_FLAG_NCCH_FIXED_KEY (1U << 3)
+#define RAW_PROGRAM_FLAG_NCCH_NO_CRYPTO (1U << 4)
+#define RAW_PROGRAM_FLAG_NCCH_SEED      (1U << 5)
 
 #define RAW_PROGRAM_SOURCE_NCSD        1U
 #define RAW_PROGRAM_SOURCE_CXI         2U
+#define RAW_PROGRAM_SOURCE_CIA         3U
 
 #define RAW_PROGRAM_MAX_ENTRIES        32U
 
