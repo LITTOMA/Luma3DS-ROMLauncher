@@ -1,0 +1,202 @@
+@ Compact fallback for titles whose executable text page has too little
+@ contiguous padding for the full SaveData lifecycle backend.  It preserves
+@ the proven directory path redirection ABI and lets the caller replace the
+@ SaveData archive ID directly with ARCHIVE_SDMC.
+
+.section .data.savedirRedirCompactPatch, "aw", %progbits
+.align 4
+
+.global savedirRedirCompactPatch
+savedirRedirCompactPatch:
+    b       compactOpenFile
+.global savedirRedirCompactPatchSubstitutedFile
+savedirRedirCompactPatchSubstitutedFile:
+    .word   0xdead2000
+.global savedirRedirCompactPatchHookFile
+savedirRedirCompactPatchHookFile:
+    .word   0xdead2001
+
+.global savedirRedirCompactPatchDirectory
+savedirRedirCompactPatchDirectory:
+    b       compactOpenDirectory
+.global savedirRedirCompactPatchSubstitutedDirectory
+savedirRedirCompactPatchSubstitutedDirectory:
+    .word   0xdead2002
+.global savedirRedirCompactPatchHookDirectory
+savedirRedirCompactPatchHookDirectory:
+    .word   0xdead2003
+
+.global savedirRedirCompactPatchCreateFile
+savedirRedirCompactPatchCreateFile:
+    b       compactCreateFile
+.global savedirRedirCompactPatchSubstitutedCreateFile
+savedirRedirCompactPatchSubstitutedCreateFile:
+    .word   0xdead2004
+.global savedirRedirCompactPatchHookCreateFile
+savedirRedirCompactPatchHookCreateFile:
+    .word   0xdead2005
+
+.global savedirRedirCompactPatchDeleteFile
+savedirRedirCompactPatchDeleteFile:
+    b       compactDeleteFile
+.global savedirRedirCompactPatchSubstitutedDeleteFile
+savedirRedirCompactPatchSubstitutedDeleteFile:
+    .word   0xdead2006
+.global savedirRedirCompactPatchHookDeleteFile
+savedirRedirCompactPatchHookDeleteFile:
+    .word   0xdead2007
+
+.global savedirRedirCompactPatchCreateDirectory
+savedirRedirCompactPatchCreateDirectory:
+    b       compactCreateDirectory
+.global savedirRedirCompactPatchSubstitutedCreateDirectory
+savedirRedirCompactPatchSubstitutedCreateDirectory:
+    .word   0xdead2008
+.global savedirRedirCompactPatchHookCreateDirectory
+savedirRedirCompactPatchHookCreateDirectory:
+    .word   0xdead2009
+
+.global savedirRedirCompactPatchDeleteDirectory
+savedirRedirCompactPatchDeleteDirectory:
+    b       compactDeleteDirectory
+.global savedirRedirCompactPatchSubstitutedDeleteDirectory
+savedirRedirCompactPatchSubstitutedDeleteDirectory:
+    .word   0xdead200a
+.global savedirRedirCompactPatchHookDeleteDirectory
+savedirRedirCompactPatchHookDeleteDirectory:
+    .word   0xdead200b
+
+compactOpenFile:
+    adr     r12, savedirRedirCompactPatchSubstitutedFile
+    b       compactRedirectPathR1
+
+compactOpenDirectory:
+    adr     r12, savedirRedirCompactPatchSubstitutedDirectory
+
+compactRedirectPathR1:
+    stmfd   sp!, {r0-r12, lr}
+    mov     r5, #4
+    ldr     r0, [sp, #4]
+    b       compactRedirectPath
+
+compactCreateFile:
+    adr     r12, savedirRedirCompactPatchSubstitutedCreateFile
+    b       compactRedirectPathR0
+
+compactDeleteFile:
+    adr     r12, savedirRedirCompactPatchSubstitutedDeleteFile
+    b       compactRedirectPathR0
+
+compactCreateDirectory:
+    adr     r12, savedirRedirCompactPatchSubstitutedCreateDirectory
+    b       compactRedirectPathR0
+
+compactDeleteDirectory:
+    adr     r12, savedirRedirCompactPatchSubstitutedDeleteDirectory
+
+compactRedirectPathR0:
+    stmfd   sp!, {r0-r12, lr}
+    mov     r5, #0
+    ldr     r0, [sp, #0]
+
+compactRedirectPath:
+    adr     r1, compactDataMount
+    mov     r2, #5
+compactCompareMount:
+    ldrh    r3, [r0], #2
+    ldrb    r4, [r1], #1
+    cmp     r3, r4
+    bne     compactCallOriginal
+    subs    r2, r2, #1
+    bne     compactCompareMount
+
+    sub     sp, sp, #0x400
+    mov     r0, sp
+    add     r3, sp, #0x3fc
+    adr     r1, savedirRedirCompactPatchCustomPath
+
+compactCopyPrefix:
+    ldrb    r2, [r1], #1
+    cmp     r2, #0
+    beq     compactAppendSuffix
+    cmp     r0, r3
+    bhs     compactPathTooLong
+    strh    r2, [r0], #2
+    b       compactCopyPrefix
+
+compactAppendSuffix:
+    add     r1, sp, #0x400
+    ldr     r1, [r1, r5]
+compactFindColon:
+    ldrh    r2, [r1], #2
+    cmp     r2, #0x3a
+    bne     compactFindColon
+
+    ldrh    r2, [r1]
+    cmp     r2, #0
+    beq     compactTerminatePath
+    cmp     r2, #0x2f
+    beq     compactCopySuffix
+    cmp     r0, r3
+    bhs     compactPathTooLong
+    mov     r2, #0x2f
+    strh    r2, [r0], #2
+
+compactCopySuffix:
+    cmp     r0, r3
+    bhs     compactPathTooLong
+    ldrh    r2, [r1], #2
+    strh    r2, [r0], #2
+    cmp     r2, #0
+    bne     compactCopySuffix
+    b       compactInvokeOriginal
+
+compactTerminatePath:
+    mov     r2, #0
+    strh    r2, [r0]
+
+compactInvokeOriginal:
+    cmp     r5, #0
+    moveq   r0, sp
+    ldreq   r1, [sp, #0x404]
+    ldrne   r0, [sp, #0x400]
+    movne   r1, sp
+    ldr     r2, [sp, #0x408]
+    ldr     r3, [sp, #0x40c]
+    ldr     r12, [sp, #0x430]
+    blx     r12
+
+    str     r0, [sp, #0x400]
+    add     sp, sp, #0x400
+    ldmfd   sp!, {r0-r12, lr}
+    bx      lr
+
+compactPathTooLong:
+    add     sp, sp, #0x400
+
+compactCallOriginal:
+    ldmfd   sp!, {r0-r12, lr}
+    bx      r12
+
+.pool
+.balign 4
+
+compactDataMount:
+    .ascii  "data:"
+
+.global savedirRedirCompactPatchCustomPath
+savedirRedirCompactPatchCustomPath:
+    .ascii  "data:/luma/saves/"
+.global savedirRedirCompactPatchTitleId
+savedirRedirCompactPatchTitleId:
+    .ascii  "0000000000000000/"
+.global savedirRedirCompactPatchRomId
+savedirRedirCompactPatchRomId:
+    .ascii  "0000000000000000\0"
+
+.balign 4
+_savedirRedirCompactPatchEnd:
+
+.global savedirRedirCompactPatchSize
+savedirRedirCompactPatchSize:
+    .word _savedirRedirCompactPatchEnd - savedirRedirCompactPatch

@@ -43,6 +43,11 @@ extern const u32 rebootPatchSize;
 extern u32 rebootPatchFopenPtr;
 extern u16 rebootPatchFileName[80+1];
 
+extern const u8 readFileSHA256Vtab11Patch[];
+extern u32 readFileSHA256Vtab11PatchCtorPtr;
+extern u32 readFileSHA256Vtab11PatchInitPtr;
+extern u32 readFileSHA256Vtab11PatchProcessPtr;
+
 extern const u8 rawImgDiagPatch[], rawImgBackendPatch[];
 extern const u8 rawImgOpenCaptureHook[], rawImgInstalledStatePostInitHook[];
 extern const u8 rawImgRawFactoryOpen[], rawImgRawFactoryRelease[];

@@ -2,11 +2,11 @@
 
 #include <3ds/types.h>
 
-#define PXI_TRACE_VERSION           12
+#define PXI_TRACE_VERSION           13
 #define PXI_TRACE_RECORD_CAPACITY   512
 #define PXI_TRACE_CAPTURE_WORDS     12
 #define PXI_TRACE_TABLE_WORDS       8
-#define PXI_TRACE_BUFFER_WORDS      16
+#define PXI_TRACE_BUFFER_WORDS      32
 
 #define PXI_TRACE_CMD_GET           0x100
 #define PXI_TRACE_CMD_CLEAR         0x101

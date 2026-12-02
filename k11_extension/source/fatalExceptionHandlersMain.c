@@ -153,6 +153,7 @@ void fatalExceptionHandlersMain(u32 *registerDump, u32 type, u32 cpuId)
             dumpHeader.additionalDataSize = 16;
             memcpy((void *)additionalData, currentCodeSet->processName, 8);
             additionalData[1] = currentCodeSet->titleId;
+
         }
         else dumpHeader.additionalDataSize = 0;
     }

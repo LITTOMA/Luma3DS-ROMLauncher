@@ -524,7 +524,8 @@ static const char *MiscellaneousMenu_GetRawImageAutoPrepareStageName(u32 stage)
     static const char *const names[] = {
         "not-run", "detect-image", "initial-status", "already-held",
         "reset", "arm-capture", "open-sd-file", "verify-capture",
-        "configure-offset", "ready", "prepare-save-directory"
+        "configure-offset", "ready", "prepare-save-directory",
+        "initialize-title-database"
     };
     return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
@@ -561,9 +562,11 @@ static Result MiscellaneousMenu_CreateDirectoryIfNeeded(FS_Archive archive, cons
 #define RAWIMG_SAVE_ACTIVE_PATH   RAWIMG_SAVE_DIRECTORY "/.active"
 #define RAWIMG_CONFIG_DIRECTORY   "/luma/config"
 #define RAWIMG_CONFIG_PATH        RAWIMG_CONFIG_DIRECTORY "/romlauncher.cfg"
+#define RAWIMG_DATABASE_LOG_PATH  "/luma/logs/romlauncher-db-init.log"
 #define RAWIMG_MENU_TEST_TAG      0x49574152U /* "RAWI" */
 #define RAWIMG_APPLICATION_TID_HIGH 0x00040000U
 #define RAWIMG_CIA_MAIN_CONTENT_INDEX 0U
+#define RAWIMG_SD_DATABASE_UNAVAILABLE 0xC8A0802BU
 
 #define RAWIMG_SELECTION_DEFAULT       1U
 #define RAWIMG_SELECTION_CONFIGURED    2U
@@ -598,12 +601,182 @@ static RawImageMenuInfo rawImgHeldInfo[RAWIMG_FILE_POOL_CAPACITY];
 static RawImageMenuInfo rawImgDetectedInfo[RAWIMG_FILE_POOL_CAPACITY];
 static RawImageMenuInfo rawImgVariantInfo[RAWIMG_VARIANT_POOL_CAPACITY];
 static FS_DirectoryEntry rawImgDirectoryEntries[RAWIMG_DIRECTORY_BATCH];
+/*
+ * The Rosalina startup thread has a 4 KiB stack.  Keep the complete raw-image
+ * scan scratch space in .bss: the nested scanner/CIA parser used to place more
+ * than one stack page of arrays in initSystem(), so even an empty or missing
+ * /games directory could fault on the next function prologue.
+ *
+ * Startup preparation and the Rosalina menu use this workspace serially.
+ */
+static RawImageSelection rawImgSelectionScratch[RAWIMG_VARIANT_POOL_CAPACITY];
+static IFile rawImgPendingFiles[RAWIMG_FILE_POOL_CAPACITY];
+static RawImageMenuInfo rawImgCandidateInfo;
+static char rawImgScanFileName[240];
+static char rawImgScanPath[256];
+static u8 rawImgFileHeader[0x200];
+static u8 rawImgCiaTmdHeader[0xA0];
+static u8 rawImgCiaSignatureBytes[4];
+static u8 rawImgCiaContentRecord[0x30];
+static u8 rawImgCiaNcchHeader[0x200];
 static bool rawImgSawUnsupportedCiaEncryption;
 static bool rawImgSawNonApplicationCia;
 static bool rawImgSawCiaWithoutExecutableMain;
 static bool rawImgVariantScanTruncated;
 static u32 rawImgVariantCount;
 static char rawImgConfigBuffer[4096];
+static char rawImgDatabaseLogBuffer[512];
+
+typedef enum
+{
+    RAWIMG_DATABASE_READY = 0,
+    RAWIMG_DATABASE_INITIALIZED_REBOOT = 1,
+    RAWIMG_DATABASE_USE_COMPATIBILITY = 2,
+} RawImageDatabaseState;
+
+static Result MiscellaneousMenu_QueryRawTitleDatabase(Handle amHandle,
+                                                       bool *available)
+{
+    *available = false;
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(0x19, 1, 0); // QueryAvailableTitleDatabase
+    cmdbuf[1] = MEDIATYPE_SD;
+
+    Result res = svcSendSyncRequest(amHandle);
+    if(R_FAILED(res))
+        return res;
+
+    res = (Result)cmdbuf[1];
+    if(R_SUCCEEDED(res))
+        *available = cmdbuf[2] != 0;
+    return res;
+}
+
+static Result MiscellaneousMenu_InitializeRawTitleDatabase(Handle amHandle)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(0x18, 2, 0); // InitializeTitleDatabase
+    cmdbuf[1] = MEDIATYPE_SD;
+    cmdbuf[2] = 0; // normal system initialization mode
+
+    Result res = svcSendSyncRequest(amHandle);
+    return R_FAILED(res) ? res : (Result)cmdbuf[1];
+}
+
+static void MiscellaneousMenu_WriteRawTitleDatabaseLog(
+    const char *serviceName, Result serviceResult, Result queryResult,
+    bool queryAvailable, Result initializeResult, Result verifyResult,
+    bool verifyAvailable, RawImageDatabaseState state)
+{
+    FS_Archive archive = 0;
+    Result res = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
+                                    fsMakePath(PATH_EMPTY, ""));
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma");
+    if(R_SUCCEEDED(res))
+        res = MiscellaneousMenu_CreateDirectoryIfNeeded(archive, "/luma/logs");
+    if(archive != 0)
+        FSUSER_CloseArchive(archive);
+    if(R_FAILED(res))
+        return;
+
+    const char *decision = state == RAWIMG_DATABASE_READY ? "ready" :
+                           state == RAWIMG_DATABASE_INITIALIZED_REBOOT ?
+                           "initialized-reboot-required" :
+                           "compatibility-fallback";
+    int length = sprintf(
+        rawImgDatabaseLogBuffer,
+        "ROM Launcher SD title database initialization\n"
+        "service=%s service_result=%08lx query_result=%08lx query_available=%u\n"
+        "initialize_result=%08lx verify_result=%08lx verify_available=%u decision=%s\n",
+        serviceName, (u32)serviceResult, (u32)queryResult,
+        queryAvailable ? 1 : 0, (u32)initializeResult, (u32)verifyResult,
+        verifyAvailable ? 1 : 0, decision
+    );
+
+    IFile file = {0};
+    res = IFile_Open(
+        &file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""),
+        fsMakePath(PATH_ASCII, RAWIMG_DATABASE_LOG_PATH),
+        FS_OPEN_CREATE | FS_OPEN_WRITE
+    );
+    if(R_SUCCEEDED(res))
+    {
+        u64 written = 0;
+        res = IFile_Write(&file, &written, rawImgDatabaseLogBuffer,
+                          (u32)length, FS_WRITE_FLUSH);
+        if(R_SUCCEEDED(res) && written == (u64)length)
+            IFile_SetSize(&file, (u64)length);
+        IFile_Close(&file);
+    }
+}
+
+static RawImageDatabaseState MiscellaneousMenu_EnsureRawTitleDatabase(void)
+{
+    Handle amHandle = 0;
+    Result serviceResult = (Result)-1;
+    Result queryResult = (Result)-1;
+    Result initializeResult = (Result)-1;
+    Result verifyResult = (Result)-1;
+    bool queryAvailable = false;
+    bool verifyAvailable = false;
+    const char *serviceName = "none";
+
+    // AM starts in parallel with Rosalina.  Retry briefly so a fresh boot does
+    // not fall back merely because the service has not registered yet.
+    srvSetBlockingPolicy(true);
+    for(u32 attempt = 0; attempt < 100 && R_FAILED(serviceResult); attempt++)
+    {
+        serviceResult = srvGetServiceHandle(&amHandle, "am:sys");
+        if(R_SUCCEEDED(serviceResult))
+        {
+            serviceName = "am:sys";
+            break;
+        }
+
+        serviceResult = srvGetServiceHandle(&amHandle, "am:u");
+        if(R_SUCCEEDED(serviceResult))
+        {
+            serviceName = "am:u";
+            break;
+        }
+        svcSleepThread(10 * 1000 * 1000LL);
+    }
+
+    RawImageDatabaseState state = RAWIMG_DATABASE_USE_COMPATIBILITY;
+    if(R_SUCCEEDED(serviceResult))
+    {
+        queryResult = MiscellaneousMenu_QueryRawTitleDatabase(
+            amHandle, &queryAvailable
+        );
+        if(R_SUCCEEDED(queryResult) && queryAvailable)
+            state = RAWIMG_DATABASE_READY;
+        else if((R_SUCCEEDED(queryResult) && !queryAvailable) ||
+                (u32)queryResult == RAWIMG_SD_DATABASE_UNAVAILABLE)
+        {
+            initializeResult =
+                MiscellaneousMenu_InitializeRawTitleDatabase(amHandle);
+            verifyResult = MiscellaneousMenu_QueryRawTitleDatabase(
+                amHandle, &verifyAvailable
+            );
+
+            // Even if AM makes the new database visible immediately, keep
+            // this boot free of virtual titles.  HOME Menu may already have
+            // cached the earlier unavailable state; the next cold boot gives
+            // every official consumer one stable database generation.
+            if(R_SUCCEEDED(initializeResult) ||
+               (R_SUCCEEDED(verifyResult) && verifyAvailable))
+                state = RAWIMG_DATABASE_INITIALIZED_REBOOT;
+        }
+        svcCloseHandle(amHandle);
+    }
+
+    MiscellaneousMenu_WriteRawTitleDatabaseLog(
+        serviceName, serviceResult, queryResult, queryAvailable,
+        initializeResult, verifyResult, verifyAvailable, state
+    );
+    return state;
+}
 
 static u32 MiscellaneousMenu_ReadLe32(const u8 *p)
 {
@@ -758,8 +931,6 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
     const u32 tmdSize = MiscellaneousMenu_ReadLe32(ciaHeader + 0x10);
     const u64 contentSize = MiscellaneousMenu_ReadLe64(ciaHeader + 0x18);
     u64 certificateOffset, ticketOffset, tmdOffset, contentOffset, contentEnd;
-    u8 tmdHeader[0xA0];
-    u8 signatureBytes[4];
 
     if(headerSize < 0x2020 || headerSize > fileSize || tmdSize < 0xA0 ||
        !MiscellaneousMenu_AlignCiaSection(headerSize, &certificateOffset) ||
@@ -774,23 +945,23 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
         return false;
     contentEnd = contentOffset + contentSize;
 
-    if(!MiscellaneousMenu_ReadExact(file, tmdOffset, signatureBytes,
-                                    sizeof(signatureBytes)))
+    if(!MiscellaneousMenu_ReadExact(file, tmdOffset, rawImgCiaSignatureBytes,
+                                     sizeof(rawImgCiaSignatureBytes)))
         return false;
     const u32 signatureBlockSize = MiscellaneousMenu_GetTmdSignatureBlockSize(
-        MiscellaneousMenu_ReadBe32(signatureBytes)
+        MiscellaneousMenu_ReadBe32(rawImgCiaSignatureBytes)
     );
     const u64 tmdBodyOffset = tmdOffset + signatureBlockSize;
     if(signatureBlockSize == 0 || tmdBodyOffset < tmdOffset ||
-       tmdBodyOffset + sizeof(tmdHeader) > tmdOffset + tmdSize ||
-       !MiscellaneousMenu_ReadExact(file, tmdBodyOffset, tmdHeader,
-                                    sizeof(tmdHeader)))
+       tmdBodyOffset + sizeof(rawImgCiaTmdHeader) > tmdOffset + tmdSize ||
+       !MiscellaneousMenu_ReadExact(file, tmdBodyOffset, rawImgCiaTmdHeader,
+                                     sizeof(rawImgCiaTmdHeader)))
         return false;
 
-    const u32 titleIdHigh = MiscellaneousMenu_ReadBe32(tmdHeader + 0x4C);
-    const u32 titleIdLow = MiscellaneousMenu_ReadBe32(tmdHeader + 0x50);
-    const u32 titleVersion = MiscellaneousMenu_ReadBe16(tmdHeader + 0x9C);
-    const u32 contentCount = MiscellaneousMenu_ReadBe16(tmdHeader + 0x9E);
+    const u32 titleIdHigh = MiscellaneousMenu_ReadBe32(rawImgCiaTmdHeader + 0x4C);
+    const u32 titleIdLow = MiscellaneousMenu_ReadBe32(rawImgCiaTmdHeader + 0x50);
+    const u32 titleVersion = MiscellaneousMenu_ReadBe16(rawImgCiaTmdHeader + 0x9C);
+    const u32 contentCount = MiscellaneousMenu_ReadBe16(rawImgCiaTmdHeader + 0x9E);
     const u64 contentRecordsOffset = tmdBodyOffset + 0xC4 + 64 * 0x24;
     if((titleIdLow == 0 && titleIdHigh == 0) || contentCount == 0 ||
        contentCount > 64 || contentRecordsOffset < tmdBodyOffset ||
@@ -814,14 +985,14 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
     bool found = false;
     for(u32 i = 0; i < contentCount; i++)
     {
-        u8 contentRecord[0x30];
         if(!MiscellaneousMenu_ReadExact(file, contentRecordsOffset + i * 0x30,
-                                        contentRecord, sizeof(contentRecord)))
+                                         rawImgCiaContentRecord,
+                                         sizeof(rawImgCiaContentRecord)))
             return false;
 
-        const u16 contentIndex = MiscellaneousMenu_ReadBe16(contentRecord + 4);
-        const u16 contentType = MiscellaneousMenu_ReadBe16(contentRecord + 6);
-        const u64 currentContentSize = MiscellaneousMenu_ReadBe64(contentRecord + 8);
+        const u16 contentIndex = MiscellaneousMenu_ReadBe16(rawImgCiaContentRecord + 4);
+        const u16 contentType = MiscellaneousMenu_ReadBe16(rawImgCiaContentRecord + 6);
+        const u64 currentContentSize = MiscellaneousMenu_ReadBe64(rawImgCiaContentRecord + 8);
         if(!MiscellaneousMenu_CiaContentIsPresent(file, headerSize, contentIndex))
             continue;
         if(currentContentSize == 0 || nextContentOffset > contentEnd ||
@@ -839,16 +1010,17 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
             return false;
         }
 
-        u8 ncchHeader[0x200];
         if(!found && contentIndex == RAWIMG_CIA_MAIN_CONTENT_INDEX &&
-           currentContentSize >= sizeof(ncchHeader) &&
-           MiscellaneousMenu_ReadHeader(file, nextContentOffset, ncchHeader) &&
-           MiscellaneousMenu_IsExecutableNcch(ncchHeader) &&
-           MiscellaneousMenu_ReadLe32(ncchHeader + 0x118) == titleIdLow &&
-           MiscellaneousMenu_ReadLe32(ncchHeader + 0x11C) == titleIdHigh)
+           currentContentSize >= sizeof(rawImgCiaNcchHeader) &&
+           MiscellaneousMenu_ReadHeader(file, nextContentOffset,
+                                        rawImgCiaNcchHeader) &&
+           MiscellaneousMenu_IsExecutableNcch(rawImgCiaNcchHeader) &&
+           MiscellaneousMenu_ReadLe32(rawImgCiaNcchHeader + 0x118) == titleIdLow &&
+           MiscellaneousMenu_ReadLe32(rawImgCiaNcchHeader + 0x11C) == titleIdHigh)
         {
             u64 ncchSize = 0;
-            if(!MiscellaneousMenu_GetNcchSize(ncchHeader, currentContentSize,
+            if(!MiscellaneousMenu_GetNcchSize(rawImgCiaNcchHeader,
+                                              currentContentSize,
                                               &ncchSize))
                 return false;
 
@@ -863,7 +1035,7 @@ static bool MiscellaneousMenu_TryCia(IFile *file, const char *path, u64 fileSize
             info->sourceKind = RAW_PROGRAM_SOURCE_CIA;
             info->titleVersion = titleVersion;
             info->contentDiscriminator = contentIndex;
-            info->ncchFlags = ncchHeader[0x18F];
+            info->ncchFlags = rawImgCiaNcchHeader[0x18F];
             found = true;
         }
 
@@ -878,21 +1050,21 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
 {
     IFile file = {0};
     u64 fileSize = 0;
-    u8 header[0x200];
     bool found = false;
 
     Result res = IFile_Open(
         &file, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, path),
         FS_OPEN_READ
     );
-    if(R_FAILED(res) || R_FAILED(IFile_GetSize(&file, &fileSize)) || fileSize < sizeof(header) ||
-       !MiscellaneousMenu_ReadHeader(&file, 0, header))
+    if(R_FAILED(res) || R_FAILED(IFile_GetSize(&file, &fileSize)) ||
+       fileSize < sizeof(rawImgFileHeader) ||
+       !MiscellaneousMenu_ReadHeader(&file, 0, rawImgFileHeader))
         goto cleanup;
 
-    if(MiscellaneousMenu_IsExecutableNcch(header))
+    if(MiscellaneousMenu_IsExecutableNcch(rawImgFileHeader))
     {
         u64 ncchSize = 0;
-        if(!MiscellaneousMenu_GetNcchSize(header, fileSize, &ncchSize))
+        if(!MiscellaneousMenu_GetNcchSize(rawImgFileHeader, fileSize, &ncchSize))
             goto cleanup;
 
         strncpy(info->path, path, sizeof(info->path) - 1);
@@ -900,38 +1072,40 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
         info->fileSize = fileSize;
         info->ncchOffset = 0;
         info->ncchSize = ncchSize;
-        info->titleIdLow = MiscellaneousMenu_ReadLe32(header + 0x118);
-        info->titleIdHigh = MiscellaneousMenu_ReadLe32(header + 0x11C);
+        info->titleIdLow = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x118);
+        info->titleIdHigh = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x11C);
         info->partitionIndex = 0;
         info->sourceKind = RAW_PROGRAM_SOURCE_CXI;
         info->titleVersion = 0;
         info->contentDiscriminator = 0;
-        info->ncchFlags = header[0x18F];
+        info->ncchFlags = rawImgFileHeader[0x18F];
         found = true;
         goto cleanup;
     }
 
-    if(memcmp(header + 0x100, "NCSD", 4) != 0)
+    if(memcmp(rawImgFileHeader + 0x100, "NCSD", 4) != 0)
     {
-        found = MiscellaneousMenu_TryCia(&file, path, fileSize, header, info);
+        found = MiscellaneousMenu_TryCia(&file, path, fileSize,
+                                         rawImgFileHeader, info);
         goto cleanup;
     }
 
     for(u32 partition = 0; partition < 8; partition++)
     {
-        u32 offsetUnits = MiscellaneousMenu_ReadLe32(header + 0x120 + 8 * partition);
-        u32 sizeUnits = MiscellaneousMenu_ReadLe32(header + 0x124 + 8 * partition);
+        u32 offsetUnits = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x120 + 8 * partition);
+        u32 sizeUnits = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x124 + 8 * partition);
         u64 ncchOffset = (u64)offsetUnits << 9;
         u64 partitionSize = (u64)sizeUnits << 9;
 
         if(offsetUnits == 0 || sizeUnits == 0 || ncchOffset > fileSize ||
            partitionSize > fileSize - ncchOffset ||
-           !MiscellaneousMenu_ReadHeader(&file, ncchOffset, header) ||
-           !MiscellaneousMenu_IsExecutableNcch(header))
+           !MiscellaneousMenu_ReadHeader(&file, ncchOffset, rawImgFileHeader) ||
+           !MiscellaneousMenu_IsExecutableNcch(rawImgFileHeader))
             continue;
 
         u64 ncchSize = 0;
-        if(!MiscellaneousMenu_GetNcchSize(header, partitionSize, &ncchSize))
+        if(!MiscellaneousMenu_GetNcchSize(rawImgFileHeader, partitionSize,
+                                          &ncchSize))
             continue;
 
         strncpy(info->path, path, sizeof(info->path) - 1);
@@ -939,13 +1113,13 @@ static bool MiscellaneousMenu_TryRawImage(const char *path, RawImageMenuInfo *in
         info->fileSize = fileSize;
         info->ncchOffset = ncchOffset;
         info->ncchSize = ncchSize;
-        info->titleIdLow = MiscellaneousMenu_ReadLe32(header + 0x118);
-        info->titleIdHigh = MiscellaneousMenu_ReadLe32(header + 0x11C);
+        info->titleIdLow = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x118);
+        info->titleIdHigh = MiscellaneousMenu_ReadLe32(rawImgFileHeader + 0x11C);
         info->partitionIndex = partition;
         info->sourceKind = RAW_PROGRAM_SOURCE_NCSD;
         info->titleVersion = 0;
         info->contentDiscriminator = partition;
-        info->ncchFlags = header[0x18F];
+        info->ncchFlags = rawImgFileHeader[0x18F];
         found = true;
         break;
     }
@@ -1188,14 +1362,13 @@ static Result MiscellaneousMenu_SaveRawSelection(u32 titleIdLow,
                                                   u32 titleIdHigh,
                                                   u64 romId)
 {
-    RawImageSelection selections[RAWIMG_VARIANT_POOL_CAPACITY];
     u32 count = MiscellaneousMenu_LoadRawSelections(
-        selections, RAWIMG_VARIANT_POOL_CAPACITY
+        rawImgSelectionScratch, RAWIMG_VARIANT_POOL_CAPACITY
     );
     u32 selected = 0;
     while(selected < count &&
-          (selections[selected].titleIdLow != titleIdLow ||
-           selections[selected].titleIdHigh != titleIdHigh))
+          (rawImgSelectionScratch[selected].titleIdLow != titleIdLow ||
+           rawImgSelectionScratch[selected].titleIdHigh != titleIdHigh))
         selected++;
     if(selected == count)
     {
@@ -1203,26 +1376,27 @@ static Result MiscellaneousMenu_SaveRawSelection(u32 titleIdLow,
             return (Result)-1;
         count++;
     }
-    selections[selected].titleIdLow = titleIdLow;
-    selections[selected].titleIdHigh = titleIdHigh;
-    selections[selected].romId = romId;
+    rawImgSelectionScratch[selected].titleIdLow = titleIdLow;
+    rawImgSelectionScratch[selected].titleIdHigh = titleIdHigh;
+    rawImgSelectionScratch[selected].romId = romId;
 
     for(u32 i = 1; i < count; i++)
     {
-        RawImageSelection value = selections[i];
+        RawImageSelection value = rawImgSelectionScratch[i];
         u64 valueTitleId = (u64)value.titleIdHigh << 32 | value.titleIdLow;
         u32 position = i;
         while(position != 0)
         {
             u64 previousTitleId =
-                (u64)selections[position - 1].titleIdHigh << 32 |
-                selections[position - 1].titleIdLow;
+                (u64)rawImgSelectionScratch[position - 1].titleIdHigh << 32 |
+                rawImgSelectionScratch[position - 1].titleIdLow;
             if(previousTitleId <= valueTitleId)
                 break;
-            selections[position] = selections[position - 1];
+            rawImgSelectionScratch[position] =
+                rawImgSelectionScratch[position - 1];
             position--;
         }
-        selections[position] = value;
+        rawImgSelectionScratch[position] = value;
     }
 
     u32 outputSize = 0;
@@ -1230,10 +1404,11 @@ static Result MiscellaneousMenu_SaveRawSelection(u32 titleIdLow,
     {
         char titleId[17], selectedRomId[17];
         MiscellaneousMenu_FormatRawHex64(
-            titleId, (u64)selections[i].titleIdHigh << 32 |
-                     selections[i].titleIdLow
+            titleId, (u64)rawImgSelectionScratch[i].titleIdHigh << 32 |
+                     rawImgSelectionScratch[i].titleIdLow
         );
-        MiscellaneousMenu_FormatRawHex64(selectedRomId, selections[i].romId);
+        MiscellaneousMenu_FormatRawHex64(selectedRomId,
+                                         rawImgSelectionScratch[i].romId);
         if(outputSize + 34 > sizeof(rawImgConfigBuffer))
             return (Result)-1;
         memcpy(rawImgConfigBuffer + outputSize, titleId, 16);
@@ -1284,8 +1459,6 @@ static u32 MiscellaneousMenu_ScanRawImages(RawImageMenuInfo *infos,
     Handle directory = 0;
     u32 count = 0;
     u32 entriesRead = 0;
-    char fileName[240];
-    char path[256];
 
     memset(infos, 0, capacity * sizeof(*infos));
     rawImgSawUnsupportedCiaEncryption = false;
@@ -1295,6 +1468,9 @@ static u32 MiscellaneousMenu_ScanRawImages(RawImageMenuInfo *infos,
     if(R_FAILED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC,
                                    fsMakePath(PATH_EMPTY, ""))))
         return 0;
+    if(R_FAILED(MiscellaneousMenu_CreateDirectoryIfNeeded(
+                    archive, RAWIMG_ROM_DIRECTORY)))
+        goto cleanup;
     if(R_FAILED(FSUSER_OpenDirectory(&directory, archive,
                                      fsMakePath(PATH_ASCII,
                                                 RAWIMG_ROM_DIRECTORY))))
@@ -1313,25 +1489,27 @@ static u32 MiscellaneousMenu_ScanRawImages(RawImageMenuInfo *infos,
                !MiscellaneousMenu_IsRawImageName(entry->name))
                 continue;
 
-            int units = utf16_to_utf8((u8 *)fileName, entry->name,
-                                      sizeof(fileName) - 1);
-            if(units < 0 || (u32)units >= sizeof(fileName))
+            int units = utf16_to_utf8((u8 *)rawImgScanFileName, entry->name,
+                                      sizeof(rawImgScanFileName) - 1);
+            if(units < 0 || (u32)units >= sizeof(rawImgScanFileName))
                 continue;
-            fileName[units] = 0;
+            rawImgScanFileName[units] = 0;
 
-            u32 nameLength = strlen(fileName);
-            if(sizeof(RAWIMG_ROM_DIRECTORY) + nameLength >= sizeof(path))
+            u32 nameLength = strlen(rawImgScanFileName);
+            if(sizeof(RAWIMG_ROM_DIRECTORY) + nameLength >=
+               sizeof(rawImgScanPath))
                 continue;
-            memcpy(path, RAWIMG_ROM_DIRECTORY,
+            memcpy(rawImgScanPath, RAWIMG_ROM_DIRECTORY,
                    sizeof(RAWIMG_ROM_DIRECTORY) - 1);
-            path[sizeof(RAWIMG_ROM_DIRECTORY) - 1] = '/';
-            memcpy(path + sizeof(RAWIMG_ROM_DIRECTORY), fileName,
+            rawImgScanPath[sizeof(RAWIMG_ROM_DIRECTORY) - 1] = '/';
+            memcpy(rawImgScanPath + sizeof(RAWIMG_ROM_DIRECTORY),
+                   rawImgScanFileName,
                    nameLength + 1);
 
-            RawImageMenuInfo candidate;
-            memset(&candidate, 0, sizeof(candidate));
-            if(MiscellaneousMenu_TryRawImage(path, &candidate))
-                infos[count++] = candidate;
+            memset(&rawImgCandidateInfo, 0, sizeof(rawImgCandidateInfo));
+            if(MiscellaneousMenu_TryRawImage(rawImgScanPath,
+                                             &rawImgCandidateInfo))
+                infos[count++] = rawImgCandidateInfo;
         }
     }
     if(count == capacity)
@@ -1348,9 +1526,8 @@ cleanup:
 static u32 MiscellaneousMenu_DetectRawImages(RawImageMenuInfo *infos,
                                               u32 capacity)
 {
-    RawImageSelection selections[RAWIMG_VARIANT_POOL_CAPACITY];
     u32 selectionCount = MiscellaneousMenu_LoadRawSelections(
-        selections, RAWIMG_VARIANT_POOL_CAPACITY
+        rawImgSelectionScratch, RAWIMG_VARIANT_POOL_CAPACITY
     );
     rawImgVariantCount = MiscellaneousMenu_ScanRawImages(
         rawImgVariantInfo, RAWIMG_VARIANT_POOL_CAPACITY
@@ -1371,7 +1548,8 @@ static u32 MiscellaneousMenu_DetectRawImages(RawImageMenuInfo *infos,
         u32 selected = start;
         u32 reason = RAWIMG_SELECTION_DEFAULT;
         const RawImageSelection *configured = MiscellaneousMenu_FindRawSelection(
-            selections, selectionCount, rawImgVariantInfo[start].titleIdLow,
+            rawImgSelectionScratch, selectionCount,
+            rawImgVariantInfo[start].titleIdLow,
             rawImgVariantInfo[start].titleIdHigh
         );
         if(configured != NULL)
@@ -1756,7 +1934,6 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
 {
     RawProgramRecord rawProgram;
     u32 diagnostic[RAWIMG_DIAGNOSTIC_WORDS] = {0};
-    IFile newHeldFiles[RAWIMG_FILE_POOL_CAPACITY] = {0};
     u32 detectedCount;
     u32 successfulCount = 0;
     u32 publishedCount = 0;
@@ -1783,6 +1960,19 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
     if(detectedCount == 0)
     {
         MiscellaneousMenu_RecordRawImageAutoPrepare(1, 0, (Result)-1, NULL);
+        return false;
+    }
+
+    RawImageDatabaseState databaseState =
+        MiscellaneousMenu_EnsureRawTitleDatabase();
+    if(databaseState == RAWIMG_DATABASE_INITIALIZED_REBOOT)
+    {
+        // AM has created the official SD title database.  Publish nothing on
+        // this boot; after one cold reboot HOME Menu will traverse the same
+        // normal database-backed path as a console that already had dbs.
+        MiscellaneousMenu_RecordRawImageAutoPrepare(
+            11, detectedCount, 0, NULL
+        );
         return false;
     }
 
@@ -1832,7 +2022,7 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
             MiscellaneousMenu_RecordRawImageAutoPrepare(6, i, entryRes,
                                                          diagnostic);
             entryRes = IFile_Open(
-                &newHeldFiles[successfulCount], ARCHIVE_SDMC,
+                &rawImgPendingFiles[successfulCount], ARCHIVE_SDMC,
                 fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, info->path),
                 FS_OPEN_READ
             );
@@ -1876,8 +2066,8 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
         {
             PxiTraceClient_RawImageControl(RAWIMG_ACTION_CANCEL, 0, 0,
                                            0, 0, diagnostic);
-            if(newHeldFiles[successfulCount].handle != 0)
-                IFile_Close(&newHeldFiles[successfulCount]);
+            if(rawImgPendingFiles[successfulCount].handle != 0)
+                IFile_Close(&rawImgPendingFiles[successfulCount]);
             MiscellaneousMenu_RecordRawImageAutoPrepare(
                 rawImgAutoPrepareStage, i, entryRes, diagnostic
             );
@@ -1907,8 +2097,8 @@ bool MiscellaneousMenu_AutoPrepareRawImageBridge(void)
 
     for(u32 i = 0; i < successfulCount; i++)
     {
-        rawImgHeldFiles[i] = newHeldFiles[i];
-        newHeldFiles[i].handle = 0;
+        rawImgHeldFiles[i] = rawImgPendingFiles[i];
+        rawImgPendingFiles[i].handle = 0;
     }
     rawImgHeldCount = successfulCount;
     return true;
@@ -1928,8 +2118,11 @@ failure:
         PxiTraceClient_CommitRawPrograms(NULL, NULL);
         MiscellaneousMenu_ClearRawSaveActiveMarker();
         for(u32 i = 0; i < RAWIMG_FILE_POOL_CAPACITY; i++)
-            if(newHeldFiles[i].handle != 0)
-                IFile_Close(&newHeldFiles[i]);
+            if(rawImgPendingFiles[i].handle != 0)
+            {
+                IFile_Close(&rawImgPendingFiles[i]);
+                rawImgPendingFiles[i].handle = 0;
+            }
         MiscellaneousMenu_RecordRawImageAutoPrepare(
             failedStage, failedIndex, res, failedSnapshot
         );

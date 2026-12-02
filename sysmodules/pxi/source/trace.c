@@ -19,6 +19,8 @@ static PxiTraceState g_trace;
 // configured Process9's raw NCCH source.  RawProgram_IsReady() is the runtime
 // gate, so an absent/invalid image leaves HOME's AM view completely official.
 #define VIRTUAL_TITLE_BOOT_INJECTION 1
+#define AM_RESULT_SD_TITLE_DATABASE_UNAVAILABLE 0xC8A0802BU
+#define AM_RESULT_SD_IMPORT_DATABASE_UNAVAILABLE 0xE0A046DFU
 
 static u32 g_virtualFlags;
 static u32 g_virtualIoTransferred;
@@ -32,6 +34,26 @@ static u32 g_virtualFrontRead;
 static u32 g_virtualFrontWords[2];
 static u32 g_virtualFsTraceBudget;
 static u32 g_virtualAmTraceBudget;
+static bool g_virtualFreshSdDatabase;
+
+#define VIRTUAL_TRACE_MAX_ARCHIVES 8
+#define VIRTUAL_TRACE_MAX_FILES 32
+
+enum
+{
+    VIRTUAL_TRACE_PENDING_NONE = 0,
+    VIRTUAL_TRACE_PENDING_OPEN_ARCHIVE,
+    VIRTUAL_TRACE_PENDING_OPEN_FILE,
+};
+
+static u32 g_virtualArchiveHandles[VIRTUAL_TRACE_MAX_ARCHIVES][2];
+static u32 g_virtualArchiveHandleCount;
+static u32 g_virtualFileHandles[VIRTUAL_TRACE_MAX_FILES][2];
+static u32 g_virtualFileHandleCount;
+static u8 g_virtualPendingFsReply[5];
+static u32 g_virtualLogoFsTraceBudget;
+static u32 g_virtualGameFsTraceBudget;
+static bool g_virtualSaveTraceArmed;
 
 static inline u32 commandIdFromHeader(u32 header)
 {
@@ -68,16 +90,28 @@ static bool shouldTraceRequest(u32 serviceId, u32 commandId)
         return true;
     }
 
-    // Do not let unrelated boot-time FS traffic consume the ring.  Start a
-    // bounded OpenFile/OpenArchive capture only after HOME has accepted the
-    // synthetic AM_TitleInfo entry.
-    bool fsRequest = serviceId >= 1 && serviceId <= 4 &&
-                     (commandId == 0x01 || commandId == 0x12);
-    if(fsRequest && g_virtualFsTraceBudget != 0)
+    // After PM starts a raw title, retain metadata-changing FS traffic long
+    // enough to cover the game's save initialization.  Bulk content reads are
+    // deliberately omitted so they cannot exhaust the fixed trace ring before
+    // the first save error is returned.
+    if(serviceId >= 1 && serviceId <= 4 &&
+       g_virtualGameFsTraceBudget != 0 &&
+       commandId != 0x09 && commandId != 0x0A && commandId != 0x4D)
     {
-        g_virtualFsTraceBudget--;
+        g_virtualGameFsTraceBudget--;
         return true;
     }
+
+    // Once HOME opens the raw title's `logo` file, retain the next small FS
+    // window without assuming that the ARM11 file-session handle is identical
+    // to Process9's OpenFile handle.  This distinguishes a normal PXI ReadFile
+    // failure from an ARM11-side rejection before the request reaches PXI.
+    if(serviceId >= 1 && serviceId <= 4 && g_virtualLogoFsTraceBudget != 0)
+    {
+        g_virtualLogoFsTraceBudget--;
+        return true;
+    }
+
     return false;
 }
 
@@ -259,7 +293,9 @@ static void readPxiPhysicalSnapshotKernel(void *opaque)
 
     // VTA2 established that the table consists of {physical address, length}
     // pairs.  Preserve the exact (possibly unaligned) first address and follow
-    // subsequent segments when the 64-byte sample crosses a boundary.
+    // subsequent segments when the sample crosses a boundary.  Keep enough
+    // data to include the complete redirected save path (the per-ROM prefix
+    // alone is already 90 UTF-16 bytes).
     u32 remaining = PXI_TRACE_BUFFER_WORDS * sizeof(u32);
     u32 copied = 0;
     for(u32 pair = 0; pair < PXI_TRACE_TABLE_WORDS / 2 && remaining != 0; pair++)
@@ -308,6 +344,104 @@ static void parsePxiBuffers(const u32 *buffer, u32 tables[4], u32 sizes[4])
         else
             index++;
     }
+}
+
+static bool virtualTraceHandleContains(const u32 handles[][2], u32 count,
+                                       u32 low, u32 high)
+{
+    for(u32 i = 0; i < count; i++)
+        if(handles[i][0] == low && handles[i][1] == high)
+            return true;
+    return false;
+}
+
+static void virtualTraceAddHandle(u32 handles[][2], u32 *count, u32 capacity,
+                                  u32 low, u32 high)
+{
+    if(virtualTraceHandleContains(handles, *count, low, high) || *count >= capacity)
+        return;
+    handles[*count][0] = low;
+    handles[*count][1] = high;
+    (*count)++;
+}
+
+static bool shouldTraceVirtualFsRequest(u32 serviceId, const u32 *buffer,
+                                        const u32 tables[4], const u32 sizes[4])
+{
+    if(serviceId < 1 || serviceId > 4)
+        return false;
+
+    g_virtualPendingFsReply[serviceId] = VIRTUAL_TRACE_PENDING_NONE;
+    u32 commandId = commandIdFromHeader(buffer[0]);
+
+    if(commandId == 0x12 && buffer[1] == 0x2345678A &&
+       buffer[2] == 2 && buffer[3] >= sizeof(u64) &&
+       sizes[0] >= sizeof(u64))
+    {
+        u32 titleId[2] = {0};
+        if(pxiPhysicalIo(tables[0], sizes[0], 0, titleId, sizeof(titleId), false) ==
+               sizeof(titleId) &&
+           RawProgram_Find(titleId[0], titleId[1], NULL))
+        {
+            g_virtualPendingFsReply[serviceId] = VIRTUAL_TRACE_PENDING_OPEN_ARCHIVE;
+            return true;
+        }
+        return false;
+    }
+
+    if(commandId == 0x01 &&
+       virtualTraceHandleContains(g_virtualArchiveHandles,
+                                  g_virtualArchiveHandleCount,
+                                  buffer[2], buffer[3]))
+    {
+        u32 pathWords[4] = {0};
+        if(sizes[0] >= sizeof(pathWords) &&
+           pxiPhysicalIo(tables[0], sizes[0], 0,
+                         pathWords, sizeof(pathWords), false) == sizeof(pathWords) &&
+           pathWords[2] == 2 && pathWords[3] == 0x6F676F6C)
+            g_virtualLogoFsTraceBudget = 64;
+        g_virtualPendingFsReply[serviceId] = VIRTUAL_TRACE_PENDING_OPEN_FILE;
+        return true;
+    }
+
+    return commandId == 0x09 &&
+           virtualTraceHandleContains(g_virtualFileHandles,
+                                      g_virtualFileHandleCount,
+                                      buffer[1], buffer[2]);
+}
+
+static void virtualTraceProcessFsReply(u32 serviceId, const u32 *buffer)
+{
+    if(serviceId < 1 || serviceId > 4)
+        return;
+
+    u8 pending = g_virtualPendingFsReply[serviceId];
+    g_virtualPendingFsReply[serviceId] = VIRTUAL_TRACE_PENDING_NONE;
+    if(pending == VIRTUAL_TRACE_PENDING_NONE || buffer[1] != 0)
+        return;
+
+    if(pending == VIRTUAL_TRACE_PENDING_OPEN_ARCHIVE)
+        virtualTraceAddHandle(g_virtualArchiveHandles,
+                              &g_virtualArchiveHandleCount,
+                              VIRTUAL_TRACE_MAX_ARCHIVES,
+                              buffer[2], buffer[3]);
+    else if(pending == VIRTUAL_TRACE_PENDING_OPEN_FILE)
+        virtualTraceAddHandle(g_virtualFileHandles,
+                              &g_virtualFileHandleCount,
+                              VIRTUAL_TRACE_MAX_FILES,
+                              buffer[2], buffer[3]);
+}
+
+static void virtualTraceResetHandles(void)
+{
+    memset(g_virtualArchiveHandles, 0, sizeof(g_virtualArchiveHandles));
+    g_virtualArchiveHandleCount = 0;
+    memset(g_virtualFileHandles, 0, sizeof(g_virtualFileHandles));
+    g_virtualFileHandleCount = 0;
+    memset(g_virtualPendingFsReply, 0, sizeof(g_virtualPendingFsReply));
+    g_virtualLogoFsTraceBudget = 0;
+    g_virtualGameFsTraceBudget = 0;
+    g_virtualSaveTraceArmed = false;
 }
 
 static void capturePxiBuffer(PxiTraceRecord *record, u32 bufferId,
@@ -413,8 +547,42 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
     if(serviceId != 7)
         return 0;
     g_virtualFlags |= 2;
-    if(reply[1] != 0)
+
+    /*
+     * A fresh SD card has no installed-title database yet.  On HOME Menu v31
+     * Process9 answers the first SD title-list request with 0xC8A0802B; HOME
+     * then retries with a stale pointer in the media-type word and never asks
+     * for the SD list again.  When a raw catalog is ready, treat only this
+     * exact command/media/result tuple as an empty official SD list.  The
+     * normal list augmentation below can then publish the virtual titles.
+     */
+    bool synthesizeEmptySdList =
+        requestCommandId == 2 &&
+        (requestParam2 & 0xFF) == MEDIATYPE_SD &&
+        reply[0] == IPC_MakeHeader(2, 2, 1) &&
+        reply[1] == AM_RESULT_SD_TITLE_DATABASE_UNAVAILABLE;
+    bool synthesizeEmptySdImportState =
+        requestCommandId == 0x3F && g_virtualFreshSdDatabase &&
+        requestParam1 == MEDIATYPE_SD &&
+        reply[0] == IPC_MakeHeader(0x3F, 2, 0) &&
+        reply[1] == AM_RESULT_SD_IMPORT_DATABASE_UNAVAILABLE;
+    if(reply[1] != 0 && !synthesizeEmptySdList &&
+       !synthesizeEmptySdImportState)
         return 0;
+    if(synthesizeEmptySdList)
+    {
+        reply[1] = 0;
+        reply[2] = 0;
+        g_virtualFreshSdDatabase = true;
+        g_virtualFlags |= 8;
+    }
+    if(synthesizeEmptySdImportState)
+    {
+        reply[1] = 0;
+        reply[2] = 0;
+        g_virtualResponseCount = 1;
+        g_virtualFlags |= 0x400000;
+    }
     g_virtualFlags |= 4;
 
     if(requestCommandId == 1 && (requestParam1 & 0xFF) == MEDIATYPE_SD &&
@@ -518,6 +686,21 @@ u32 PxiTrace_AugmentVirtualTitleReply(u32 serviceId, u32 requestCommandId,
         g_virtualResponseCount = 1;
         g_virtualFlags |= 0x100000;
     }
+    else if(requestCommandId == 0x48 && g_virtualFreshSdDatabase &&
+            requestParam1 == MEDIATYPE_SD &&
+            reply[0] == IPC_MakeHeader(0x48, 2, 0) && reply[2] == 0)
+    {
+        /*
+         * ReloadDBS reports whether the selected title database is usable.
+         * HOME Menu will not request GetTitleInfo for any SD title when a
+         * fresh card has no title.db, even if GetTitleList itself succeeds.
+         * We already replaced the exact missing-database GetTitleList error
+         * above, so expose the matching virtual SD catalog as loaded here.
+         */
+        reply[2] = 1;
+        g_virtualResponseCount = 1;
+        g_virtualFlags |= 0x200000;
+    }
     return g_virtualResponseCount;
 }
 
@@ -554,8 +737,8 @@ static bool recordEvent(u32 serviceId, PxiTraceDirection direction, const u32 *b
     else if(serviceId == 7 && record->commandId == 3)
         capturePxiBuffer(record, direction == PXI_TRACE_REQUEST ? 0 : 1,
                          pxiBufferTables, pxiBufferSizes);
-    else if(serviceId >= 1 && serviceId <= 4 && direction == PXI_TRACE_REQUEST &&
-            (record->commandId == 0x01 || record->commandId == 0x12))
+    else if(serviceId >= 1 && serviceId <= 4 &&
+            direction == PXI_TRACE_REQUEST)
         capturePxiBuffer(record, 0, pxiBufferTables, pxiBufferSizes);
 
     record->virtualFlags = g_virtualFlags;
@@ -575,6 +758,7 @@ static bool recordEvent(u32 serviceId, PxiTraceDirection direction, const u32 *b
 void PxiTrace_Init(void)
 {
     memset(&g_trace, 0, sizeof(g_trace));
+    virtualTraceResetHandles();
     RecursiveLock_Init(&g_trace.lock);
 }
 
@@ -584,6 +768,7 @@ void PxiTrace_Clear(void)
     g_trace.count = 0;
     g_trace.dropped = 0;
     g_trace.nextSequence = 0;
+    virtualTraceResetHandles();
     // A manual clear immediately precedes the one-shot Rosalina raw archive
     // probe.  Preserve enough FS traffic to record OpenArchive/OpenFile even
     // though boot-time virtual-title enumeration is disabled.
@@ -595,10 +780,60 @@ bool PxiTrace_RecordRequest(u32 serviceId, const u32 *buffer,
                             u32 pxiBufferTables[4], u32 pxiBufferSizes[4])
 {
     RecursiveLock_Lock(&g_trace.lock);
-    bool trace = shouldTraceRequest(serviceId, commandIdFromHeader(buffer[0]));
-    if(trace)
+    u32 commandId = commandIdFromHeader(buffer[0]);
+
+    // PxiPM command 2 carries two FS_ProgramInfo copies.  Reset at the exact
+    // raw-title launch so the trace contains the save startup sequence rather
+    // than HOME Menu enumeration traffic from earlier in the boot.
+    if(serviceId == 5 && commandId == 2 && commandWordCount(buffer[0]) >= 7 &&
+       (RawProgram_Find(buffer[1], buffer[2], NULL) ||
+        RawProgram_Find(buffer[5], buffer[6], NULL)))
+    {
+        g_trace.count = 0;
+        g_trace.dropped = 0;
+        g_trace.nextSequence = 0;
+        g_virtualGameFsTraceBudget = 240;
+        g_virtualSaveTraceArmed = true;
+    }
+
+    bool fsCandidate = serviceId >= 1 && serviceId <= 4 &&
+                       (commandId == 0x01 || commandId == 0x09 ||
+                        commandId == 0x12);
+    if(fsCandidate)
         parsePxiBuffers(buffer, pxiBufferTables, pxiBufferSizes);
-    else
+
+    // Launch-time content traffic nearly fills the trace ring before older
+    // SDKs begin save initialization.  Rebase the trace exactly once at the
+    // first redirected save-file open, but retain the immediately preceding
+    // FS window.  Those requests contain the archive format/create decision
+    // that explains why a title reaches its first read without a save file.
+    if(g_virtualSaveTraceArmed && serviceId >= 1 && serviceId <= 4 &&
+       commandId == 0x01 && commandWordCount(buffer[0]) >= 10 &&
+       buffer[4] == 4 && buffer[5] >= 24) // PATH_UTF16, at least "/luma/saves/"
+    {
+        const u32 keep = g_trace.count < 32 ? g_trace.count : 32;
+        if(keep != 0 && keep != g_trace.count)
+            memmove(g_trace.records,
+                    &g_trace.records[g_trace.count - keep],
+                    keep * sizeof(PxiTraceRecord));
+        g_trace.count = keep;
+        g_trace.dropped = 0;
+        for(u32 i = 0; i < keep; i++)
+            g_trace.records[i].sequence = i;
+        g_trace.nextSequence = keep;
+        g_virtualGameFsTraceBudget = 64;
+        g_virtualSaveTraceArmed = false;
+    }
+
+    bool trace = shouldTraceRequest(serviceId, commandId);
+    if(fsCandidate)
+        trace |= shouldTraceVirtualFsRequest(
+            serviceId, buffer, pxiBufferTables, pxiBufferSizes
+        );
+
+    if(trace && !fsCandidate)
+        parsePxiBuffers(buffer, pxiBufferTables, pxiBufferSizes);
+    else if(!trace)
     {
         memset(pxiBufferTables, 0, 4 * sizeof(u32));
         memset(pxiBufferSizes, 0, 4 * sizeof(u32));
@@ -613,6 +848,7 @@ void PxiTrace_RecordReply(u32 serviceId, const u32 *buffer,
                           const u32 pxiBufferTables[4], const u32 pxiBufferSizes[4])
 {
     RecursiveLock_Lock(&g_trace.lock);
+    virtualTraceProcessFsReply(serviceId, buffer);
     recordEvent(serviceId, PXI_TRACE_REPLY, buffer, pxiBufferTables, pxiBufferSizes);
     RecursiveLock_Unlock(&g_trace.lock);
 }

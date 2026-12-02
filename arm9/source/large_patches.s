@@ -228,6 +228,54 @@ rebootPatchSize:
 
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
 
+.section .large_patch.readFileSHA256Vtab11, "aw", %progbits
+.arm
+.balign 4
+
+.global readFileSHA256Vtab11Patch
+readFileSHA256Vtab11Patch: @ Result Write(this, u32 off, u8 *data, u32 size)
+    push {r0-r4, lr}
+
+    @ Build a temporary DataChainProcessor on the stack.
+    sub sp, #0x14
+    push {sp}
+
+    ldr r0, [sp]
+    ldr r4, readFileSHA256Vtab11PatchCtorPtr
+    blx r4
+
+    ldr r0, [sp]
+    ldr r1, [sp, #0x20]
+    ldr r2, [sp, #0x24]
+    ldr r4, readFileSHA256Vtab11PatchInitPtr
+    blx r4
+
+    @ DataChainProcessor::Process(&proc, this, off, 0, size).
+    ldr r0, [sp]
+    ldr r1, [sp, #0x24]
+    str r1, [sp]
+    ldr r1, [sp, #0x18]
+    ldr r2, [sp, #0x1c]
+    mov r3, #0
+    ldr r4, readFileSHA256Vtab11PatchProcessPtr
+    blx r4
+
+    @ Preserve ProcessBytes' Result in r0 while restoring the caller state.
+    add sp, #0x1c
+    pop {r1-r4, pc}
+
+.global readFileSHA256Vtab11PatchCtorPtr
+.global readFileSHA256Vtab11PatchInitPtr
+.global readFileSHA256Vtab11PatchProcessPtr
+readFileSHA256Vtab11PatchCtorPtr: .word 0
+readFileSHA256Vtab11PatchInitPtr: .word 0
+readFileSHA256Vtab11PatchProcessPtr: .word 0
+
+.pool
+.balign 4
+
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+
 
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
 
@@ -373,13 +421,12 @@ rawImgOpenCaptureHook:
 rawImgInstalledStatePostInitHook:
     @ This replaces the original `subs r5,r0,#0; bge success` immediately
     @ after InstalledTitleStateInitialize.  Installed titles keep the exact
-    @ original result.  The uninstalled raw title is accepted only for the
-    @ precise observed NotFound result, exact TID and a fully ready backend.
+    @ original result.  A failed raw title is accepted only after an exact
+    @ catalog TID match and with a fully ready backend.  Preserve the original
+    @ failure in r5 so every non-catalog title remains completely official.
     cmp r0, #0
     bge rawImgInstalledStateInitSuccess
-    ldr r1, rawImgInstalledNotFoundResult
-    cmp r0, r1
-    bne rawImgInstalledStateInitFailure
+    movs r5, r0
     ldr r2, [sp, #0x20]
     ldr r3, rawImgBackendAddress
     ldr r3, [r3, #0x2c]
@@ -419,7 +466,6 @@ rawImgInstalledStateInitSuccess:
     bx r3
 
 rawImgInstalledStateInitFailure:
-    movs r5, r0
     bx lr
 
 .balign 2
@@ -565,8 +611,6 @@ rawImgAllocatorVeneerPtr:
     .word 0x0802B0CC
 rawImgCommandReplyHeader:
     .word 0x00450040
-rawImgInstalledNotFoundResult:
-    .word 0xC8804478
 rawImgStateContinuationPtr:
     .word 0x0805ECB7
 rawImgFactoryOpenFailureResult:

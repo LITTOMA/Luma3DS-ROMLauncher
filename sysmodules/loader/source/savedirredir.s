@@ -65,6 +65,200 @@ savedirRedirPatchSubstitutedDeleteDirectory:
 savedirRedirPatchHookDeleteDirectory:
     .word   0xdead100b
 
+.global savedirRedirPatchMount
+savedirRedirPatchMount:
+    @ Preserve the SDK's SaveData lifecycle.  An empty per-ROM directory is
+    @ an unformatted save container, not a successfully mounted empty save.
+    adr     r12, savedirRedirPatchInitializedAddress
+    ldr     r12, [r12]
+    ldr     r2, [r12]
+    cmp     r2, #0
+    bne     savedirMountInitialized
+    adr     r0, savedirNotFormatted
+    ldr     r0, [r0]
+    bx      lr
+
+savedirMountInitialized:
+    mov     r1, #9
+.global savedirRedirPatchMountOriginal
+savedirRedirPatchMountOriginal:
+    .word   0xdead100c
+
+.global savedirRedirPatchFormatSaveData
+savedirRedirPatchFormatSaveData:
+    @ FSUSER_FormatSaveData is the transition from an unformatted SaveData
+    @ container to a mountable one.  Rosalina has already created the backing
+    @ directory, so make that transition explicit and let the SDK retry its
+    @ normal mount path.
+    adr     r12, savedirRedirPatchInitializedAddress
+    ldr     r12, [r12]
+    mov     r0, #1
+    str     r0, [r12]
+    mov     r0, #0
+    bx      lr
+
+.global savedirRedirPatchDeleteSaveData
+savedirRedirPatchDeleteSaveData:
+    @ The title's original FSUSER_DeleteSaveData targets an installed SaveData
+    @ archive.  This title instead owns an ordinary per-ROM directory on SD,
+    @ so reproduce the same container lifecycle on that directory: open SDMC,
+    @ recursively remove the container, recreate it empty, then let the SDK's
+    @ normal FormatSaveData -> mount retry continue.
+    stmfd   sp!, {r4-r10, lr}
+    ldr     r4, [r0]                    @ fs:USER session handle
+    mrc     p15, 0, r5, c13, c0, 3
+    add     r5, r5, #0x80               @ thread command buffer
+
+    @ FSUSER_OpenArchive(ARCHIVE_SDMC, PATH_EMPTY).
+    ldr     r0, savedirOpenArchiveCommand
+    str     r0, [r5, #0]
+    mov     r0, #9
+    str     r0, [r5, #4]
+    mov     r0, #1
+    str     r0, [r5, #8]
+    str     r0, [r5, #12]
+    mov     r0, #1
+    mov     r0, r0, lsl #14
+    add     r0, r0, #2
+    str     r0, [r5, #16]
+    adr     r0, savedirEmptyArchivePath
+    str     r0, [r5, #20]
+    mov     r0, r4
+    svc     0x32
+    cmp     r0, #0
+    bne     savedirDeleteSaveReturn
+    ldr     r0, [r5, #4]
+    cmp     r0, #0
+    bne     savedirDeleteSaveReturn
+    ldr     r6, [r5, #8]                @ SDMC archive low word
+    ldr     r7, [r5, #12]               @ SDMC archive high word
+
+    @ FSUSER_DeleteDirectoryRecursively on this ROM's save root.
+    ldr     r0, savedirDeleteTreeCommand
+    str     r0, [r5, #0]
+    mov     r0, #0
+    str     r0, [r5, #4]
+    str     r6, [r5, #8]
+    str     r7, [r5, #12]
+    mov     r0, #3                      @ PATH_ASCII
+    str     r0, [r5, #16]
+    mov     r0, #46                     @ path bytes including NUL
+    str     r0, [r5, #20]
+    ldr     r0, savedirArchivePathDescriptor
+    str     r0, [r5, #24]
+    adr     r0, savedirRedirPatchArchivePath
+    str     r0, [r5, #28]
+    mov     r0, r4
+    svc     0x32
+    cmp     r0, #0
+    movne   r9, r0
+    bne     savedirDeleteSaveClose
+    ldr     r9, [r5, #4]
+    cmp     r9, #0
+    beq     savedirDeleteSaveCreate
+    ldr     r0, savedirFileNotFound
+    cmp     r9, r0
+    beq     savedirDeleteSaveCreate
+    ldr     r0, savedirPathNotFound
+    cmp     r9, r0
+    beq     savedirDeleteSaveCreate
+    ldr     r0, savedirNotFound
+    cmp     r9, r0
+    bne     savedirDeleteSaveClose
+    b       savedirDeleteSaveCreate
+
+.balign 4
+.global savedirRedirPatchArchivePath
+savedirRedirPatchArchivePath:
+    .ascii  "/luma/saves/"
+.global savedirRedirPatchArchiveTitleId
+savedirRedirPatchArchiveTitleId:
+    .ascii  "0000000000000000/"
+.global savedirRedirPatchArchiveRomId
+savedirRedirPatchArchiveRomId:
+    .ascii  "0000000000000000\0"
+
+.balign 4
+
+savedirDeleteSaveCreate:
+    @ Recreate the empty container; FormatSaveData will mark it mountable.
+    ldr     r0, savedirCreateDirectoryCommand
+    str     r0, [r5, #0]
+    mov     r0, #0
+    str     r0, [r5, #4]
+    str     r6, [r5, #8]
+    str     r7, [r5, #12]
+    mov     r0, #3
+    str     r0, [r5, #16]
+    mov     r0, #46
+    str     r0, [r5, #20]
+    mov     r0, #0                      @ attributes
+    str     r0, [r5, #24]
+    ldr     r0, savedirArchivePathDescriptor
+    str     r0, [r5, #28]
+    adr     r0, savedirRedirPatchArchivePath
+    str     r0, [r5, #32]
+    mov     r0, r4
+    svc     0x32
+    cmp     r0, #0
+    movne   r9, r0
+    ldreq   r9, [r5, #4]
+
+savedirDeleteSaveClose:
+    @ Always release the temporary SDMC archive.  Preserve an earlier error.
+    ldr     r0, savedirCloseArchiveCommand
+    str     r0, [r5, #0]
+    str     r6, [r5, #4]
+    str     r7, [r5, #8]
+    mov     r0, r4
+    svc     0x32
+    cmp     r9, #0
+    movne   r0, r9
+    bne     savedirDeleteSaveReturn
+    cmp     r0, #0
+    bne     savedirDeleteSaveReturn
+    ldr     r0, [r5, #4]
+    cmp     r0, #0
+    bne     savedirDeleteSaveReturn
+
+    @ The empty directory is now an unformatted replacement container.
+    adr     r0, savedirRedirPatchInitializedAddress
+    ldr     r0, [r0]
+    mov     r1, #0
+    str     r1, [r0]
+    mov     r0, #0
+
+savedirDeleteSaveReturn:
+    ldmfd   sp!, {r4-r10, pc}
+
+savedirNotFormatted:
+    .word   0xc8a04554
+
+savedirOpenArchiveCommand:
+    .word   0x080c00c2
+savedirDeleteTreeCommand:
+    .word   0x08070142
+savedirCreateDirectoryCommand:
+    .word   0x08090182
+savedirCloseArchiveCommand:
+    .word   0x080e0080
+savedirArchivePathDescriptor:
+    .word   0x000b8002
+savedirFileNotFound:
+    .word   0xc8804470
+savedirPathNotFound:
+    .word   0xc8804471
+savedirNotFound:
+    .word   0xc8804478
+savedirEmptyArchivePath:
+    .byte   0
+
+.balign 4
+
+.global savedirRedirPatchInitializedAddress
+savedirRedirPatchInitializedAddress:
+    .word   0xdead100d
+
 savedirOpenFile:
     adr     r12, savedirRedirPatchSubstitutedFile
     b       savedirRedirectPathR1
@@ -165,7 +359,7 @@ savedirTerminatePath:
     strh    r2, [r0]
 
 savedirInvokeOriginal:
-    @ Invoke the complete original SDK function with only r1 replaced.
+    @ Invoke the complete original SDK function with only the path replaced.
     cmp     r5, #0
     moveq   r0, sp
     ldreq   r1, [sp, #0x404]
@@ -196,6 +390,7 @@ savedirCallOriginal:
 
 savedirDataMount:
     .ascii  "data:"
+
 
 .global savedirRedirPatchCustomPath
 savedirRedirPatchCustomPath:

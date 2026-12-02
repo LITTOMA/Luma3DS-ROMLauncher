@@ -73,11 +73,26 @@ static Result loadWithoutDependencies(Handle *outDebug, ProcessData **outProcess
     u32 serviceCount;
     for(serviceCount = 0; serviceCount < 34 && *(u64 *)localcaps->service_access[serviceCount] != 0; serviceCount++);
 
-    // Not in official PM: patch local caps to give access to everything
+    // FS must register the identity of the process that Loader actually
+    // created.  Installed titles normally carry the same ID in the launch
+    // request and in their verified exheader, but a virtual/raw title reaches
+    // PM through synthesized HOME Menu metadata.  Keep the requested media
+    // type (the raw catalog deliberately behaves as SD media), while taking
+    // the canonical program ID from the verified exheader and clearing all
+    // otherwise-unused FS_ProgramInfo padding.
+    FS_ProgramInfo registeredProgramInfo = {0};
+    registeredProgramInfo.programId = localcaps->title_id;
+    registeredProgramInfo.mediaType = programInfo->mediaType;
+
+    // Preserve the title's complete storage identity (extdata and accessible
+    // save IDs included).  Luma traditionally widens only the archive-access
+    // mask; replacing the structure would break official shared-extdata paths
+    // such as the system Play Coin archive.
     ExHeader_Arm11StorageInfo storageInfo = localcaps->storage_info;
     storageInfo.fs_access_info = 0xFFFFFFFF;
 
-    TRY(FSREG_Register(pid, programHandle, programInfo, &storageInfo));
+    TRY(FSREG_Register(pid, programHandle, &registeredProgramInfo,
+                       &storageInfo));
     TRY(SRVPM_RegisterProcess(pid, serviceCount, localcaps->service_access));
 
     if (localcaps->reslimit_category <= RESLIMIT_CATEGORY_OTHER) {

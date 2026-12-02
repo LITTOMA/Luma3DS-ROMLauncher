@@ -1843,6 +1843,150 @@ u32 patchP9AccessChecks(u8 *pos, u32 size)
     return 0;
 }
 
+static bool p9RangeContains(u32 base, u32 size, u32 address, u32 length)
+{
+    return address >= base && length <= size && address - base <= size - length;
+}
+
+static u16 p9ReadU16(const u8 *address)
+{
+    u16 value;
+    memcpy(&value, address, sizeof(value));
+    return value;
+}
+
+static u32 p9ReadU32(const u8 *address)
+{
+    u32 value;
+    memcpy(&value, address, sizeof(value));
+    return value;
+}
+
+static bool p9FindVtable(u8 *pos, u32 size, u32 process9MemAddr,
+                         const u8 *pattern, u32 patternSize, s32 instructionOffset,
+                         u32 *vtableAddress)
+{
+    u8 *match = memsearch(pos, pattern, size, patternSize);
+    if(match == NULL)
+        return false;
+
+    u32 matchOffset = (u32)(match - pos);
+    if((instructionOffset < 0 && matchOffset < (u32)-instructionOffset) ||
+       (instructionOffset >= 0 && (u32)instructionOffset > size - matchOffset))
+        return false;
+
+    u32 instructionFileOffset = matchOffset + instructionOffset;
+    if(instructionFileOffset > size - sizeof(u16))
+        return false;
+
+    u16 instruction = p9ReadU16(pos + instructionFileOffset);
+    if((instruction & 0xF800) != 0x4800) // Thumb LDR literal
+        return false;
+
+    u32 instructionAddress = process9MemAddr + instructionFileOffset;
+    u32 literalAddress = ((instructionAddress + 4) & ~3U) + 4 * (instruction & 0xFF);
+    if(!p9RangeContains(process9MemAddr, size, literalAddress, sizeof(u32)))
+        return false;
+
+    u32 address = p9ReadU32(pos + literalAddress - process9MemAddr);
+    if(!p9RangeContains(process9MemAddr, size, address, 13 * sizeof(u32)))
+        return false;
+
+    *vtableAddress = address;
+    return true;
+}
+
+static bool p9IsReadFileShaStub(u8 *pos, u32 size, u32 process9MemAddr, u32 function)
+{
+    static const u8 stub[] = {0x00, 0x48, 0x70, 0x47, 0xF8, 0x46, 0xC0, 0xE0};
+    u32 address = function & ~1U;
+
+    return (function & 1) != 0 &&
+           p9RangeContains(process9MemAddr, size, address, sizeof(stub)) &&
+           memcmp(pos + address - process9MemAddr, stub, sizeof(stub)) == 0;
+}
+
+bool patchReadFileSHA256Vtab11(u8 *pos, u32 size, u32 process9MemAddr)
+{
+    static const u8 ncchVtableRefPattern[] = {0x77, 0x46, 0x06, 0x74, 0x47, 0x74};
+    static const u8 shaVtable1RefPattern[] = {0x00, 0x1F, 0x01, 0x60, 0x20, 0x30};
+    static const u8 shaVtable2RefPattern[] = {0x00, 0x1F, 0x01, 0x60, 0x01, 0x00, 0x20, 0x31};
+    u32 ncchVtable, shaVtable1, shaVtable2;
+
+    if(size < 13 * sizeof(u32) ||
+       !p9FindVtable(pos, size, process9MemAddr, ncchVtableRefPattern,
+                     sizeof(ncchVtableRefPattern), sizeof(ncchVtableRefPattern), &ncchVtable) ||
+       !p9FindVtable(pos, size, process9MemAddr, shaVtable1RefPattern,
+                     sizeof(shaVtable1RefPattern), -2, &shaVtable1) ||
+       !p9FindVtable(pos, size, process9MemAddr, shaVtable2RefPattern,
+                     sizeof(shaVtable2RefPattern), -2, &shaVtable2) ||
+       ncchVtable == shaVtable1 || ncchVtable == shaVtable2 || shaVtable1 == shaVtable2)
+        return false;
+
+    u8 *ncchSlot11 = pos + ncchVtable - process9MemAddr + 11 * sizeof(u32);
+    u8 *shaSlot11_1 = pos + shaVtable1 - process9MemAddr + 11 * sizeof(u32);
+    u8 *shaSlot11_2 = pos + shaVtable2 - process9MemAddr + 11 * sizeof(u32);
+    u32 ncchWrite = p9ReadU32(ncchSlot11);
+    u32 shaWrite1 = p9ReadU32(shaSlot11_1);
+    u32 shaWrite2 = p9ReadU32(shaSlot11_2);
+
+    if((ncchWrite & 1) == 0 ||
+       !p9IsReadFileShaStub(pos, size, process9MemAddr, shaWrite1) ||
+       !p9IsReadFileShaStub(pos, size, process9MemAddr, shaWrite2))
+        return false;
+
+    u32 ncchWriteAddress = ncchWrite & ~1U;
+    if(!p9RangeContains(process9MemAddr, size, ncchWriteAddress, sizeof(u32)) ||
+       p9ReadU32(pos + ncchWriteAddress - process9MemAddr) != 0x0005B5F0)
+        return false;
+
+    u32 constructor = 0, init = 0, process = 0;
+    u32 writeOffset = ncchWriteAddress - process9MemAddr;
+    bool foundReturn = false;
+
+    // The known Write method is short. Keep the scan bounded even if a future
+    // Process9 happens to contain the entry signature but not the same routine.
+    for(u32 offset = writeOffset; offset + 4 <= size && offset < writeOffset + 0x400; offset += 2)
+    {
+        u16 first = p9ReadU16(pos + offset);
+        if((first & 0xFF00) == 0xBD00) // pop {..., pc}
+        {
+            foundReturn = true;
+            break;
+        }
+
+        u16 second = p9ReadU16(pos + offset + 2);
+        if((first & 0xF800) != 0xF000 || (second & 0xF800) != 0xF800)
+            continue;
+
+        s32 callOffset = ((first & 0x07FF) << 11) | (second & 0x07FF);
+        callOffset = (callOffset & 0x1FFFFF) - (callOffset & 0x200000);
+        u32 callAddress = process9MemAddr + offset;
+        u32 target = callAddress + 4 + 2 * callOffset;
+        if(!p9RangeContains(process9MemAddr, size, target, sizeof(u32)))
+            return false;
+
+        switch(p9ReadU32(pos + target - process9MemAddr))
+        {
+            case 0x60422201: constructor = target | 1; break;
+            case 0x000DB538: init = target | 1; break;
+            case 0x0006B5F0: process = target | 1; break;
+        }
+    }
+
+    if(!foundReturn || constructor == 0 || init == 0 || process == 0)
+        return false;
+
+    readFileSHA256Vtab11PatchCtorPtr = constructor;
+    readFileSHA256Vtab11PatchInitPtr = init;
+    readFileSHA256Vtab11PatchProcessPtr = process;
+
+    u32 replacement = (u32)readFileSHA256Vtab11Patch;
+    memcpy(shaSlot11_1, &replacement, sizeof(replacement));
+    memcpy(shaSlot11_2, &replacement, sizeof(replacement));
+    return true;
+}
+
 u32 patchUnitInfoValueSet(u8 *pos, u32 size)
 {
     //Look for UNITINFO value being set during kernel sync

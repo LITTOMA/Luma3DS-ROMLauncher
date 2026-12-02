@@ -207,6 +207,16 @@ static int ERRF_FormatError(char *out, const ERRF_FatalErrInfo *info, bool isLog
         case ERRF_ERRTYPE_CARD_REMOVED:
         {
             const char *medium = R_MODULE(info->resCode) == RM_SDMC ? "SD card" : "cartridge";
+            if(isLogFile)
+            {
+                out += ERRF_FormatGenericInfo(out, info);
+                // Official callers still provide the reporting PC for the
+                // special card-removed form.  Preserve it in the log so a
+                // deliberately synthesized media-removal sentinel can be
+                // resolved back to the exact HOME Menu decision site.
+                out += sprintf(out, "Address:          0x%08lx\n", info->pcAddr);
+                out += sprintf(out, "Error code:       0x%08lx\n", info->resCode);
+            }
             out += sprintf(out, "The %s was removed.\n", medium);
             break;
         }
@@ -271,10 +281,10 @@ static Result ERRF_SaveErrorToFile(ERRF_FatalErrInfo *info)
     if(R_FAILED(svcGetSystemInfo(&out, 0x10000, 0x203))) svcBreak(USERBREAK_ASSERT);
     isSdMode = (bool)out;
 
-    // Bail out early if we know we're unable to write anything, and do not log "SD/cartridge removed" stuff
-    if (info->type == ERRF_ERRTYPE_CARD_REMOVED)
-        return 0;
-    else if (!isSdMode && info->type == ERRF_ERRTYPE_NAND_DAMAGED)
+    // A raw-image launch failure can be reported as "SD card removed" even
+    // while SDMC remains writable.  Attempt the normal error log in that
+    // case; a genuinely removed card simply makes IFile_Open fail below.
+    if (!isSdMode && info->type == ERRF_ERRTYPE_NAND_DAMAGED)
         return info->resCode;
 
     n = ERRF_FormatError(buf, info, true);
@@ -336,11 +346,14 @@ void ERRF_HandleCommands(void)
         {
             ERRF_PreprocessErrInfo(&info, (cmdbuf + 1));
             ERRF_SaveErrorToFile(&info);
-            if(ERRF_IsHomeMenuAmFailure(&info))
+            if(ERRF_IsHomeMenuAmFailure(&info) ||
+               info.type == ERRF_ERRTYPE_CARD_REMOVED)
             {
                 // The fatal request has already completed, so the PXI ring
                 // contains both its request buffers and Process9's Result.
-                // Persist it before ErrDisp waits for the reboot button.
+                // A raw-image launch failure is often reported by HOME Menu
+                // as "SD Card Removed" even though SDMC is still writable;
+                // persist that path too before ErrDisp waits for reboot.
                 MiscellaneousMenu_WritePxiTraceFile(NULL, NULL);
             }
             if(!menuShouldExit && info.type != ERRF_ERRTYPE_LOG_ONLY)

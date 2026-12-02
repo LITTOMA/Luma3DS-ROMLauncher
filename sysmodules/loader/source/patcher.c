@@ -124,6 +124,33 @@ static bool dirCheck(FS_ArchiveID archiveId, const char *path)
     return ret;
 }
 
+static bool dirCheckNonEmpty(FS_ArchiveID archiveId, const char *path,
+                             bool *nonEmpty)
+{
+    static FS_DirectoryEntry entry;
+    FS_Archive archive;
+    Handle handle;
+    u32 entriesRead = 0;
+
+    *nonEmpty = false;
+    if(R_FAILED(FSUSER_OpenArchive(&archive, archiveId,
+                                   fsMakePath(PATH_EMPTY, ""))))
+        return false;
+
+    Result res = FSUSER_OpenDirectory(&handle, archive,
+                                      fsMakePath(PATH_ASCII, path));
+    if(R_SUCCEEDED(res))
+    {
+        res = FSDIR_Read(handle, &entriesRead, 1, &entry);
+        FSDIR_Close(handle);
+    }
+    FSUSER_CloseArchive(archive);
+
+    if(R_FAILED(res)) return false;
+    *nonEmpty = entriesRead != 0;
+    return true;
+}
+
 static bool openLumaFile(IFile *file, const char *path)
 {
     FS_ArchiveID archiveId = isSdMode ? ARCHIVE_SDMC : ARCHIVE_NAND_RW;
@@ -241,6 +268,155 @@ static u32 findTextPayloadSpace(u8 *code, u32 textSize, u32 payloadSize)
     return 0xFFFFFFFF;
 }
 
+static bool findWritableDataWord(u8 *code, u32 codeSize, u32 textSize,
+                                 u32 roSize, u32 dataSize, u32 dataAddress,
+                                 u32 *stateOffset, u32 *stateAddress)
+{
+    u32 roundedTextSize = (textSize + 4095) & 0xFFFFF000;
+    u32 roundedRoSize = (roSize + 4095) & 0xFFFFF000;
+    u32 roundedDataSize = (dataSize + 4095) & 0xFFFFF000;
+    u32 dataStart = roundedTextSize + roundedRoSize;
+    u32 firstOffset = dataStart + ((dataSize + 3) & ~3);
+    u32 endOffset = dataStart + roundedDataSize;
+
+    if(firstOffset > endOffset || endOffset > codeSize ||
+       endOffset - firstOffset < 4)
+        return false;
+
+    for(u32 offset = firstOffset; offset <= endOffset - 4; offset += 4)
+    {
+        if(*(u32 *)(code + offset) == 0)
+        {
+            *stateOffset = offset;
+            *stateAddress = dataAddress + (offset - dataStart);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static u32 findGetThisSaveDataSecureValue(u8 *code, u32 size)
+{
+    // The command header is kept in a literal pool immediately following the
+    // Nintendo SDK wrapper.  Resolve the PC-relative load instead of relying
+    // on a title-specific function address or on one SDK prologue layout.
+    for(u32 literal = 0; literal <= size - 4; literal += 4)
+    {
+        if(*(u32 *)(code + literal) != 0x086F0040) continue;
+
+        u32 start = findFunctionStart(code, literal);
+        if(start == 0xFFFFFFFF || literal - start > 0x80) continue;
+
+        bool loadsHeader = false,
+             sendsRequest = false;
+        for(u32 pos = start; pos < literal; pos += 4)
+        {
+            u32 instruction = *(u32 *)(code + pos);
+            if((instruction & 0xFFFFF000) == 0xE59F1000 &&
+               pos + 8 + (instruction & 0xFFF) == literal)
+                loadsHeader = true;
+            if(instruction == 0xEF000032)
+                sendsRequest = true;
+        }
+
+        if(loadsHeader && sendsRequest) return start;
+    }
+
+    return 0xFFFFFFFF;
+}
+
+static u32 findSetThisSaveDataSecureValue(u8 *code, u32 size)
+{
+    // SetThisSaveDataSecureValue is the write-side companion to the query
+    // above.  Some games issue it only after all save files have already
+    // been written successfully; leaving it on the official SaveData path
+    // makes a directory-backed raw title fail its final save-completion step.
+    // Locate the complete SDK IPC wrapper from its command-header literal so
+    // this remains independent of the title and of a fixed code address.
+    for(u32 literal = 0; literal <= size - 4; literal += 4)
+    {
+        if(*(u32 *)(code + literal) != 0x08750180) continue;
+
+        u32 start = findFunctionStart(code, literal);
+        if(start == 0xFFFFFFFF || literal - start > 0x80) continue;
+
+        bool loadsHeader = false,
+             sendsRequest = false;
+        for(u32 pos = start; pos < literal; pos += 4)
+        {
+            u32 instruction = *(u32 *)(code + pos);
+            if((instruction & 0xFFFF0000) == 0xE59F0000 &&
+               pos + 8 + (instruction & 0xFFF) == literal)
+                loadsHeader = true;
+            if(instruction == 0xEF000032)
+                sendsRequest = true;
+        }
+
+        if(loadsHeader && sendsRequest) return start;
+    }
+
+    return 0xFFFFFFFF;
+}
+
+static u32 findFormatSaveData(u8 *code, u32 size)
+{
+    // FSUSER_FormatSaveData command header.  Locate the IPC wrapper from its
+    // literal and verify both the PC-relative load and SendSyncRequest SVC.
+    for(u32 literal = 0; literal <= size - 4; literal += 4)
+    {
+        if(*(u32 *)(code + literal) != 0x084C0242) continue;
+
+        u32 start = findFunctionStart(code, literal);
+        if(start == 0xFFFFFFFF || literal - start > 0x100) continue;
+
+        bool loadsHeader = false,
+             sendsRequest = false;
+        for(u32 pos = start; pos < literal; pos += 4)
+        {
+            u32 instruction = *(u32 *)(code + pos);
+            if((instruction & 0xFFFF0000) == 0xE59F0000 &&
+               pos + 8 + (instruction & 0xFFF) == literal)
+                loadsHeader = true;
+            if(instruction == 0xEF000032)
+                sendsRequest = true;
+        }
+
+        if(loadsHeader && sendsRequest) return start;
+    }
+
+    return 0xFFFFFFFF;
+}
+
+static u32 findDeleteSaveData(u8 *code, u32 size)
+{
+    // FSUSER_DeleteSaveData command header.  This wrapper owns the complete
+    // SaveData-container deletion step used by the SDK's corruption recovery.
+    for(u32 literal = 0; literal <= size - 4; literal += 4)
+    {
+        if(*(u32 *)(code + literal) != 0x08520100) continue;
+
+        u32 start = findFunctionStart(code, literal);
+        if(start == 0xFFFFFFFF || literal - start > 0x100) continue;
+
+        bool loadsHeader = false,
+             sendsRequest = false;
+        for(u32 pos = start; pos < literal; pos += 4)
+        {
+            u32 instruction = *(u32 *)(code + pos);
+            if((instruction & 0xFFFF0000) == 0xE59F0000 &&
+               pos + 8 + (instruction & 0xFFF) == literal)
+                loadsHeader = true;
+            if(instruction == 0xEF000032)
+                sendsRequest = true;
+        }
+
+        if(loadsHeader && sendsRequest) return start;
+    }
+
+    return 0xFFFFFFFF;
+}
+
 static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
                                u32 *fsTryOpenFile,
                                u32 *fsTryOpenDirectory,
@@ -299,7 +475,8 @@ static bool findSaveDirSymbols(u8 *code, u32 size, u32 *fsMountArchive,
             // loop identifies the path ABI.  These are optional because
             // newer games can create files through OpenFile + FS_OPEN_CREATE.
             if(*fsTryCreateFile == 0xFFFFFFFF &&
-               addr32[0] == 0xE351003A &&
+               (addr32[0] == 0xE351003A ||
+                addr32[0] == 0xE350003A) &&
                addr32[1] == 0x1AFFFFFC &&
                addr32[0xD] == 0xE590C018 &&
                addr32[0xF] == 0xE12FFF3C)
@@ -800,7 +977,8 @@ exit:
     return ret;
 }
 
-static bool rawSaveDirectoryIsActive(u64 progId, char romId[17])
+static bool rawSaveDirectoryIsActive(u64 progId, char romId[17],
+                                     bool *initialized)
 {
     static const char activePath[] = "/luma/saves/.active";
     char expectedTitleId[] = "0000000000000000";
@@ -808,6 +986,8 @@ static bool rawSaveDirectoryIsActive(u64 progId, char romId[17])
     char savePath[] = "/luma/saves/0000000000000000/0000000000000000";
     IFile file;
     bool found = false;
+
+    *initialized = false;
 
     if(!isSdMode) return false;
 
@@ -835,7 +1015,8 @@ static bool rawSaveDirectoryIsActive(u64 progId, char romId[17])
                 romId[16] = 0;
                 memcpy(savePath + 12, expectedTitleId, 16);
                 memcpy(savePath + 29, romId, 16);
-                found = dirCheck(ARCHIVE_SDMC, savePath);
+                found = dirCheckNonEmpty(ARCHIVE_SDMC, savePath,
+                                         initialized);
             }
             break;
         }
@@ -844,8 +1025,8 @@ static bool rawSaveDirectoryIsActive(u64 progId, char romId[17])
     return found;
 }
 
-static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
-                                      u32 fsMountArchive)
+static u32 findSaveMountCallInstruction(u8 *code, u32 textSize,
+                                        u32 fsMountArchive)
 {
     for(u32 addr = 8; addr <= textSize - 4; addr += 4)
     {
@@ -853,21 +1034,24 @@ static u32 findSaveMountIdInstruction(u8 *code, u32 textSize,
         if(instruction[0] == MAKE_BRANCH_LINK(addr, fsMountArchive) &&
            instruction[-2] == 0xE3A01004 &&
            instruction[-1] == 0xE1A0000D)
-            return addr - 8;
+            return addr;
     }
 
     return 0xFFFFFFFF;
 }
 
-static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
+static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 codeSize,
+                                  u32 textSize,
+                                  u32 roSize, u32 dataSize, u32 dataAddress,
                                   u32 chainedOpenFile)
 {
     char romId[17];
+    bool saveInitialized;
 
     // Rosalina publishes the current boot's exact TID/RomId pairs.  Matching
     // both identities prevents another variant of the same title from using
     // this directory-backed save patch accidentally.
-    if(!rawSaveDirectoryIsActive(progId, romId)) return true;
+    if(!rawSaveDirectoryIsActive(progId, romId, &saveInitialized)) return true;
 
     u32 fsMountArchive,
         fsTryOpenFile,
@@ -884,45 +1068,100 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
                           chainedOpenFile))
         return false;
 
-    u32 saveMountId = findSaveMountIdInstruction(code, textSize,
-                                                 fsMountArchive);
+    u32 saveMountCall = findSaveMountCallInstruction(code, textSize,
+                                                     fsMountArchive);
+    u32 fsFormatSaveData = findFormatSaveData(code, textSize);
+    u32 fsDeleteSaveData = findDeleteSaveData(code, textSize);
+    u32 fsGetThisSaveDataSecureValue =
+        findGetThisSaveDataSecureValue(code, textSize);
+    u32 fsSetThisSaveDataSecureValue =
+        findSetThisSaveDataSecureValue(code, textSize);
+    u32 stateOffset,
+        stateAddress;
     u32 payloadOffset = findTextPayloadSpace(code, textSize,
                                              savedirRedirPatchSize);
-    if(saveMountId == 0xFFFFFFFF || payloadOffset == 0xFFFFFFFF)
+    bool useFullBackend = fsFormatSaveData != 0xFFFFFFFF &&
+                          payloadOffset != 0xFFFFFFFF &&
+                          findWritableDataWord(code, codeSize, textSize,
+                                               roSize, dataSize, dataAddress,
+                                               &stateOffset, &stateAddress);
+
+    // The full backend includes recursive SaveData deletion and recreation.
+    // Some older titles have less executable padding than that backend needs.
+    // Fall back to the original compact directory backend instead of aborting
+    // the title launch; it retains normal read/write/commit behavior and the
+    // secure-value compatibility patches without consuming another page.
+    if(!useFullBackend)
+        payloadOffset = findTextPayloadSpace(code, textSize,
+                                             savedirRedirCompactPatchSize);
+
+    if(saveMountCall == 0xFFFFFFFF || payloadOffset == 0xFFFFFFFF)
         return false;
 
-    u32 directoryEntryOffset = (u32)savedirRedirPatchDirectory -
-                               (u32)savedirRedirPatch;
-    u32 fileSubstitutedOffset = (u32)&savedirRedirPatchSubstitutedFile -
-                                (u32)savedirRedirPatch;
-    u32 fileHookOffset = (u32)&savedirRedirPatchHookFile -
-                         (u32)savedirRedirPatch;
-    u32 directoryHookOffset = (u32)&savedirRedirPatchHookDirectory -
-                              (u32)savedirRedirPatch;
-    const u8 *optionalEntries[] = {
-        savedirRedirPatchCreateFile,
-        savedirRedirPatchDeleteFile,
-        savedirRedirPatchCreateDirectory,
-        savedirRedirPatchDeleteDirectory,
-    };
+    const u8 *payload = useFullBackend ? savedirRedirPatch :
+                                         savedirRedirCompactPatch;
+    u32 payloadSize = useFullBackend ? savedirRedirPatchSize :
+                                       savedirRedirCompactPatchSize;
+    const u8 *directoryEntry = useFullBackend ?
+        savedirRedirPatchDirectory : savedirRedirCompactPatchDirectory;
+    u32 *fileSubstituted = useFullBackend ?
+        &savedirRedirPatchSubstitutedFile :
+        &savedirRedirCompactPatchSubstitutedFile;
+    u32 *fileHook = useFullBackend ?
+        &savedirRedirPatchHookFile : &savedirRedirCompactPatchHookFile;
+    u32 *directorySubstituted = useFullBackend ?
+        &savedirRedirPatchSubstitutedDirectory :
+        &savedirRedirCompactPatchSubstitutedDirectory;
+    u32 *directoryHook = useFullBackend ?
+        &savedirRedirPatchHookDirectory :
+        &savedirRedirCompactPatchHookDirectory;
+    char *titleId = useFullBackend ? savedirRedirPatchTitleId :
+                                     savedirRedirCompactPatchTitleId;
+    char *selectedRomId = useFullBackend ? savedirRedirPatchRomId :
+                                           savedirRedirCompactPatchRomId;
+    const u8 *optionalEntries[4];
+    u32 *optionalSubstituted[4];
+    u32 *optionalHooks[4];
+    if(useFullBackend)
+    {
+        optionalEntries[0] = savedirRedirPatchCreateFile;
+        optionalEntries[1] = savedirRedirPatchDeleteFile;
+        optionalEntries[2] = savedirRedirPatchCreateDirectory;
+        optionalEntries[3] = savedirRedirPatchDeleteDirectory;
+        optionalSubstituted[0] = &savedirRedirPatchSubstitutedCreateFile;
+        optionalSubstituted[1] = &savedirRedirPatchSubstitutedDeleteFile;
+        optionalSubstituted[2] = &savedirRedirPatchSubstitutedCreateDirectory;
+        optionalSubstituted[3] = &savedirRedirPatchSubstitutedDeleteDirectory;
+        optionalHooks[0] = &savedirRedirPatchHookCreateFile;
+        optionalHooks[1] = &savedirRedirPatchHookDeleteFile;
+        optionalHooks[2] = &savedirRedirPatchHookCreateDirectory;
+        optionalHooks[3] = &savedirRedirPatchHookDeleteDirectory;
+    }
+    else
+    {
+        optionalEntries[0] = savedirRedirCompactPatchCreateFile;
+        optionalEntries[1] = savedirRedirCompactPatchDeleteFile;
+        optionalEntries[2] = savedirRedirCompactPatchCreateDirectory;
+        optionalEntries[3] = savedirRedirCompactPatchDeleteDirectory;
+        optionalSubstituted[0] = &savedirRedirCompactPatchSubstitutedCreateFile;
+        optionalSubstituted[1] = &savedirRedirCompactPatchSubstitutedDeleteFile;
+        optionalSubstituted[2] = &savedirRedirCompactPatchSubstitutedCreateDirectory;
+        optionalSubstituted[3] = &savedirRedirCompactPatchSubstitutedDeleteDirectory;
+        optionalHooks[0] = &savedirRedirCompactPatchHookCreateFile;
+        optionalHooks[1] = &savedirRedirCompactPatchHookDeleteFile;
+        optionalHooks[2] = &savedirRedirCompactPatchHookCreateDirectory;
+        optionalHooks[3] = &savedirRedirCompactPatchHookDeleteDirectory;
+    }
     u32 optionalFunctions[] = {
         fsTryCreateFile,
         fsTryDeleteFile,
         fsTryCreateDirectory,
         fsTryDeleteDirectory,
     };
-    u32 *optionalSubstituted[] = {
-        &savedirRedirPatchSubstitutedCreateFile,
-        &savedirRedirPatchSubstitutedDeleteFile,
-        &savedirRedirPatchSubstitutedCreateDirectory,
-        &savedirRedirPatchSubstitutedDeleteDirectory,
-    };
-    u32 *optionalHooks[] = {
-        &savedirRedirPatchHookCreateFile,
-        &savedirRedirPatchHookDeleteFile,
-        &savedirRedirPatchHookCreateDirectory,
-        &savedirRedirPatchHookDeleteDirectory,
-    };
+    u32 directoryEntryOffset = (u32)directoryEntry - (u32)payload;
+    u32 fileSubstitutedOffset = (u32)fileSubstituted - (u32)payload;
+    u32 fileHookOffset = (u32)fileHook - (u32)payload;
+    u32 directoryHookOffset = (u32)directoryHook - (u32)payload;
 
     u32 fileInstruction = *(u32 *)(code + fsTryOpenFile);
     if(chainedOpenFile != 0xFFFFFFFF)
@@ -934,39 +1173,50 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
         s32 branchOffset = ((s32)(fileInstruction << 8)) >> 6;
         u32 layeredFsEntry = (u32)((s32)(fsTryOpenFile + 8) +
                                    branchOffset);
-        savedirRedirPatchSubstitutedFile =
+        *fileSubstituted =
             MAKE_BRANCH(payloadOffset + fileSubstitutedOffset,
                         layeredFsEntry);
     }
     else
-        savedirRedirPatchSubstitutedFile = fileInstruction;
-    savedirRedirPatchHookFile = MAKE_BRANCH(payloadOffset + fileHookOffset,
-                                            fsTryOpenFile + 4);
+        *fileSubstituted = fileInstruction;
+    *fileHook = MAKE_BRANCH(payloadOffset + fileHookOffset,
+                            fsTryOpenFile + 4);
     if(fsTryOpenDirectory != 0xFFFFFFFF)
     {
-        savedirRedirPatchSubstitutedDirectory =
-            *(u32 *)(code + fsTryOpenDirectory);
-        savedirRedirPatchHookDirectory =
+        *directorySubstituted = *(u32 *)(code + fsTryOpenDirectory);
+        *directoryHook =
             MAKE_BRANCH(payloadOffset + directoryHookOffset,
                         fsTryOpenDirectory + 4);
     }
     for(u32 i = 0; i < 4; i++)
     {
         if(optionalFunctions[i] == 0xFFFFFFFF) continue;
-        u32 hookOffset = (u32)optionalHooks[i] -
-                         (u32)savedirRedirPatch;
+        u32 hookOffset = (u32)optionalHooks[i] - (u32)payload;
         *optionalSubstituted[i] = *(u32 *)(code + optionalFunctions[i]);
         *optionalHooks[i] = MAKE_BRANCH(payloadOffset + hookOffset,
                                         optionalFunctions[i] + 4);
     }
-    memcpy(savedirRedirPatchTitleId, "0000000000000000", 16);
-    progIdToStr(savedirRedirPatchTitleId + 15, progId);
-    memcpy(savedirRedirPatchRomId, romId, 16);
+    if(useFullBackend)
+    {
+        u32 mountOriginalOffset = (u32)&savedirRedirPatchMountOriginal -
+                                  (u32)savedirRedirPatch;
+        savedirRedirPatchMountOriginal =
+            MAKE_BRANCH(payloadOffset + mountOriginalOffset, fsMountArchive);
+        savedirRedirPatchInitializedAddress = stateAddress;
+        *(u32 *)(code + stateOffset) = saveInitialized ? 1 : 0;
+    }
+    memcpy(titleId, "0000000000000000", 16);
+    progIdToStr(titleId + 15, progId);
+    memcpy(selectedRomId, romId, 16);
+    if(useFullBackend)
+    {
+        memcpy(savedirRedirPatchArchiveTitleId, titleId, 16);
+        memcpy(savedirRedirPatchArchiveRomId, romId, 16);
+    }
 
-    memcpy(code + payloadOffset, savedirRedirPatch,
-           savedirRedirPatchSize);
+    memcpy(code + payloadOffset, payload, payloadSize);
 
-    // Commit all supporting behavior first and the archive identity last.
+    // Commit all supporting behavior first and the mount lifecycle last.
     // For an ordinary directory-backed archive, SaveData commit is a no-op;
     // the original caller still proceeds through its normal data: unmount.
     *(u32 *)(code + fsTryOpenFile) =
@@ -978,14 +1228,66 @@ static bool patchRawSaveDirectory(u64 progId, u8 *code, u32 textSize,
     for(u32 i = 0; i < 4; i++)
     {
         if(optionalFunctions[i] == 0xFFFFFFFF) continue;
-        u32 entryOffset = (u32)optionalEntries[i] -
-                          (u32)savedirRedirPatch;
+        u32 entryOffset = (u32)optionalEntries[i] - (u32)payload;
         *(u32 *)(code + optionalFunctions[i]) =
             MAKE_BRANCH(optionalFunctions[i], payloadOffset + entryOffset);
     }
     *(u32 *)(code + fsCommitSaveData) = 0xE3A00000; // mov r0, #0
     *(u32 *)(code + fsCommitSaveData + 4) = 0xE12FFF1E; // bx lr
-    *(u32 *)(code + saveMountId) = 0xE3A01009;
+    if(fsGetThisSaveDataSecureValue != 0xFFFFFFFF)
+    {
+        // A directory-backed raw title has no entry in FS's anti-rollback
+        // database.  Gamecard saves do not use that database, so make only
+        // this raw-title SDK query succeed with the gamecard flag set.  The
+        // complete stub is written in place and does not consume any of the
+        // scarce text-padding payload space.
+        static const u32 secureValueStub[] = {
+            0xE3A0C000, // mov r12, #0
+            0xE5C1C000, // strb r12, [r1]  (value does not exist)
+            0xE3A00001, // mov r0, #1
+            0xE5C20000, // strb r0, [r2]   (gamecard save semantics)
+            0xE3A00000, // mov r0, #0
+            0xE5830000, // str r0, [r3]
+            0xE5830004, // str r0, [r3, #4]
+            0xE12FFF1E, // bx lr           (Result success)
+        };
+        memcpy(code + fsGetThisSaveDataSecureValue, secureValueStub,
+               sizeof(secureValueStub));
+    }
+    if(fsSetThisSaveDataSecureValue != 0xFFFFFFFF)
+    {
+        // The redirected archive persists ordinary SD files and has no entry
+        // in FS's installed-title anti-rollback database.  Treat the paired
+        // secure-value update as successfully completed for this active raw
+        // title, matching the gamecard-style query semantics above.
+        *(u32 *)(code + fsSetThisSaveDataSecureValue) = 0xE3A00000;
+        *(u32 *)(code + fsSetThisSaveDataSecureValue + 4) = 0xE12FFF1E;
+    }
+    if(useFullBackend)
+    {
+        u32 mountEntryOffset = (u32)savedirRedirPatchMount -
+                               (u32)savedirRedirPatch;
+        u32 formatEntryOffset = (u32)savedirRedirPatchFormatSaveData -
+                                (u32)savedirRedirPatch;
+        u32 deleteSaveEntryOffset = (u32)savedirRedirPatchDeleteSaveData -
+                                    (u32)savedirRedirPatch;
+        *(u32 *)(code + fsFormatSaveData) =
+            MAKE_BRANCH(fsFormatSaveData,
+                        payloadOffset + formatEntryOffset);
+        if(fsDeleteSaveData != 0xFFFFFFFF)
+            *(u32 *)(code + fsDeleteSaveData) =
+                MAKE_BRANCH(fsDeleteSaveData,
+                            payloadOffset + deleteSaveEntryOffset);
+        *(u32 *)(code + saveMountCall) =
+            MAKE_BRANCH_LINK(saveMountCall,
+                             payloadOffset + mountEntryOffset);
+    }
+    else
+    {
+        // The compact backend is the proven pre-lifecycle implementation:
+        // keep the SDK mount call intact and substitute only ARCHIVE_SDMC.
+        *(u32 *)(code + saveMountCall - 8) = 0xE3A01009;
+    }
 
     return true;
 }
@@ -1456,7 +1758,8 @@ void patchCode(u64 progId, u16 progVer, u8 *code, u32 size, u32 textSize, u32 ro
         }
     }
 
-    if(isApp && !patchRawSaveDirectory(progId, code, textSize,
+    if(isApp && !patchRawSaveDirectory(progId, code, size, textSize, roSize,
+                                       dataSize, dataAddress,
                                        layeredFsOpenFile))
         goto error;
 
